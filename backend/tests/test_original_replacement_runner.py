@@ -132,6 +132,8 @@ def test_zero_photo_editable_poster_extracts_existing_photos_and_model_rejects_e
         f"帮我{env.service.EXTRACT_EXISTING_PHOTO_RULE}\n{env.service.EDITABLE_HTML_OUTPUT_RULE}\n\n"
         "https://example.com/input-1.png"
     )
+    assert "严禁直接从成品海报裁剪带海报文字" in env.client.triggers[0][1]
+    assert "必须调用 generate_image" in env.client.triggers[0][1]
     logo_only = env.service.create_task(env.db, whole_task_id="whole_test", source_asset_id="source",
                                         replacements=[{"target": "Logo", "asset_id": "beef"}])
     logo_result = run(env, logo_only)
@@ -140,6 +142,64 @@ def test_zero_photo_editable_poster_extracts_existing_photos_and_model_rejects_e
     assert f"帮我把图1的Logo替换成图2，同时{env.service.EXTRACT_EXISTING_PHOTO_RULE}" in logo_prompt
     assert "拆出照片图层与 Logo 图层" in logo_prompt
     assert "只额外拆出 Logo" not in logo_prompt
+
+
+def test_zero_photo_attaches_parent_candidate_originals_and_excludes_style_and_logo(env):
+    for asset_id in ("ref_poster", "real_photo", "edit_photo", "style_ref", "brand_ref", "logo"):
+        prepared = storage.prepare_upload(env.settings, env.store, png_bytes(), asset_id + ".png")
+        env.db.assets.insert_one({"_id": asset_id, "original_name": asset_id + ".png", "path": prepared.path,
+                                  "prepared_path": prepared.prepared_path, "width": 320, "height": 240,
+                                  "mime_type": "image/png"})
+    env.db.whole_tasks.insert_one({
+        "_id": "whole_with_refs",
+        "input": {
+            "reference_asset_ids": ["ref_poster", "real_photo", "logo"],
+            "style_reference_asset_ids": ["style_ref"],
+            "logo_asset_id": "logo",
+        },
+        "brand": {"reference_asset_ids": ["brand_ref"], "logo_asset_ids": ["logo"]},
+    })
+    env.db.whole_versions.insert_one({
+        "_id": "wver_v2",
+        "task_id": "whole_with_refs",
+        "model_input": {"images": [{"asset_id": "edit_photo", "role": "edit_reference"}]},
+    })
+
+    # Logo-only default editable poster passes edit_photo + ref_poster + real_photo as match-only candidates.
+    logo_only = env.service.create_task(
+        env.db, whole_task_id="whole_with_refs", source_asset_id="source",
+        replacements=[{"target": "Logo", "asset_id": "logo"}],
+        metadata={"source_version_id": "wver_v2"},
+    )
+    assert run(env, logo_only)["status"] == "succeeded"
+    prompt = env.client.triggers[0][1]
+    assert "图3、图4、图5是生成图1时上传过的候选参考素材" in prompt
+    assert "仅当某张候选图正是图1照片区域中已经使用的实拍原照时" in prompt
+    assert "绝不可把图1的照片替换成无关参考图" in prompt
+    urls = prompt.split("\n\n", 1)[1].splitlines()
+    assert len(urls) == 5  # source + logo + edit_photo + ref_poster + real_photo (excludes style_ref/brand_ref)
+
+    # Split-all-elements with zero explicit photos also receives candidate originals & anti-raw-crop rule.
+    split_all = env.service.create_task(
+        env.db, whole_task_id="whole_with_refs", source_asset_id="source",
+        replacements=[], split_all_elements=True,
+        metadata={"source_version_id": "wver_v2"},
+    )
+    assert run(env, split_all)["status"] == "succeeded"
+    split_prompt = env.client.triggers[1][1]
+    assert "严禁直接从成品海报裁剪带海报文字" in split_prompt
+    assert "图2、图3、图4是生成图1时上传过的候选参考素材" in split_prompt
+
+    # Explicit photo replacement does NOT attach unrelated parent candidate references.
+    explicit = env.service.create_task(
+        env.db, whole_task_id="whole_with_refs", source_asset_id="source",
+        replacements=[{"target": "右下角牛肉", "asset_id": "beef"}],
+        metadata={"source_version_id": "wver_v2"},
+    )
+    assert run(env, explicit)["status"] == "succeeded"
+    explicit_prompt = env.client.triggers[2][1]
+    assert "候选参考素材" not in explicit_prompt
+    assert len(explicit_prompt.split("\n\n", 1)[1].splitlines()) == 2
 
 
 def test_missing_source_and_non_image_are_rejected(env):

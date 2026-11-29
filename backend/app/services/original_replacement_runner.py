@@ -32,9 +32,13 @@ EDITABLE_HTML_OUTPUT_RULE = (
     "请交付离线可编辑 editor.html 以及与图1同尺寸的不透明最终 PNG（final.png）。"
 )
 EXTRACT_EXISTING_PHOTO_RULE = (
-    "将图1中现有的照片/主体区域拆成可独立移动、缩放和替换的照片图层（保留原有摄影内容与文字、装饰等其余固定设计），"
+    "将图1中现有的照片/主体区域拆成可独立移动、缩放和替换的照片图层（未要求全部拆层时，其余文字、艺术字与装饰保持固定），"
     "不要把现有照片锁死在固定层中。"
+    "严禁直接从成品海报裁剪带海报文字、标题、价格、边框或纯色背景底板的矩形裁片作为照片图层（拖动照片时绝不能拖出海报上的文字或外围底色）；"
+    "若没有匹配到完整实拍原照，必须调用 generate_image 从图1提取并补全干净、无海报文字、无外围背景底色的完整纯照片作为照片图层，"
+    "固定层挖空照片窗口并保留原文字与装饰。"
 )
+MAX_CANDIDATE_ORIGINALS = 5
 HTML_MISSING_ERROR = "该运行未返回 HTML 编辑器。"
 _UNSUPPORTED_FORMAT_MESSAGE = "不支持此格式"
 
@@ -144,6 +148,60 @@ def input_images(task: dict[str, Any]) -> list[dict[str, Any]]:
     return images
 
 
+def _candidate_original_asset_ids(db: Any, task: dict[str, Any], *, excluded_ids: set[str]) -> list[str]:
+    """Candidate user-uploaded photos from the parent poster, used only to match existing photos when none were picked."""
+    parent = db.whole_tasks.find_one({"_id": task.get("whole_task_id")}) or {}
+    version = (
+        db.whole_versions.find_one({"_id": task.get("source_version_id")})
+        if task.get("source_version_id")
+        else None
+    ) or {}
+    parent_input = parent.get("input") or {}
+    parent_series = parent.get("series") or {}
+    parent_brand = parent.get("brand") or {}
+    excluded = set(excluded_ids)
+    for asset_id in (
+        (task.get("logo_reference") or {}).get("asset_id"),
+        parent_input.get("logo_asset_id"),
+        parent_series.get("logo_asset_id"),
+        *(parent_input.get("style_reference_asset_ids") or []),
+        *(parent_brand.get("reference_asset_ids") or []),
+        *(parent_brand.get("logo_asset_ids") or []),
+        *(version.get("series_style_reference_ids") or []),
+        *(parent_series.get("style_reference_ids") or []),
+    ):
+        if asset_id:
+            excluded.add(str(asset_id))
+
+    raw_ids: list[str] = []
+    for item in version.get("series_content_refs") or []:
+        if isinstance(item, dict) and item.get("asset_id"):
+            raw_ids.append(str(item["asset_id"]))
+    for item in (version.get("model_input") or {}).get("images") or []:
+        if isinstance(item, dict) and item.get("role") == "edit_reference" and item.get("asset_id"):
+            raw_ids.append(str(item["asset_id"]))
+    for asset_id in parent_input.get("product_asset_ids") or []:
+        if asset_id:
+            raw_ids.append(str(asset_id))
+    for asset_id in parent_input.get("reference_asset_ids") or []:
+        if asset_id:
+            raw_ids.append(str(asset_id))
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for asset_id in raw_ids:
+        if asset_id in excluded or asset_id in seen:
+            continue
+        seen.add(asset_id)
+        asset = db.assets.find_one({"_id": asset_id})
+        if not asset or not asset.get("path") or not str(asset.get("mime_type") or "").startswith("image/"):
+            continue
+        candidates.append(asset_id)
+        if len(candidates) >= MAX_CANDIDATE_ORIGINALS:
+            break
+    return candidates
+
+
 def _build_input(db: Any, settings: Settings, store: ObjectStore, client: CoreAIClient, task: dict[str, Any]) -> str:
     expires = max(settings.cos_presign_expiry_seconds, settings.core_ai_background_replace_agent_timeout_seconds + 600)
     urls: dict[str, str] = {}
@@ -208,6 +266,20 @@ def _build_input(db: Any, settings: Settings, store: ObjectStore, client: CoreAI
             "文字按原稿内容与风格制作为独立艺术字透明 PNG 图层，不改写文案；照片使用对应原照，底图完整不透明。"
             "按 skill 的元素拆层流程交付离线 HTML、完整图层，以及与图1同尺寸的不透明最终 PNG。"
         )
+    if not photo_items:
+        candidate_ids = _candidate_original_asset_ids(db, task, excluded_ids=set(image_ids))
+        if candidate_ids:
+            candidate_labels = []
+            for asset_id in candidate_ids:
+                image_ids.append(asset_id)
+                candidate_labels.append(f"图{len(image_ids)}")
+            joined = "、".join(candidate_labels)
+            instruction += (
+                f"\n{joined}是生成图1时上传过的候选参考素材（可能同时包含版式参考海报与实拍原照，不是要求换新图的替换列表）："
+                "请先逐一核对，仅当某张候选图正是图1照片区域中已经使用的实拍原照时，直接优先使用该完整原照文件作为对应照片图层（保真不重绘）；"
+                "若候选图是旧参考海报、风格参考或与图1当前照片内容无关，必须忽略，绝不可把图1的照片替换成无关参考图。"
+                "若没有任何候选图与图1当前照片匹配，再按上述规则用 generate_image 提取并补全干净无文字的完整纯照片。"
+            )
     if logo_reference := task.get("logo_reference"):
         image_ids.append(logo_reference["asset_id"])
         instruction += f"\n图{len(image_ids)}是官方 Logo，仅用于识别品牌标识。" + SERIES_LOGO_OUTPUT_RULE

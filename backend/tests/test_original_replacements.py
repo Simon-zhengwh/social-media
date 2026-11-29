@@ -674,14 +674,26 @@ def test_invalid_replacement_selection_is_rejected(env, items):
 def test_zero_original_editable_poster_is_allowed_while_model_requires_items(env):
     with pytest.raises(ValidationError):
         create(env, [], kind="model")
-    task = create(env, [])
+    env.db.whole_tasks.update_one(
+        {"_id": env.task_id},
+        {"$set": {"input.reference_asset_ids": ["beef", "environment"]}},
+    )
+    task = create(env, [{"target": "Logo", "asset_id": "logo"}])
     complete(env, task)
     prompt = env.client.triggers[0][1]
     assert original_replacement_runner.EXTRACT_EXISTING_PHOTO_RULE in prompt
     assert original_replacement_runner.EDITABLE_HTML_OUTPUT_RULE in prompt
+    assert "图3、图4是生成图1时上传过的候选参考素材" in prompt
+    assert len(prompt.split("\n\n", 1)[1].splitlines()) == 4
     result = apply(env, task)
     version = env.db.whole_versions.find_one({"_id": result["current_version_id"]})
-    assert version["instruction"] == "原照替换：可编辑海报"
+    assert version["instruction"] == "原照替换：Logo"
+
+    empty_task = create(env, [])
+    complete(env, empty_task)
+    empty_result = apply(env, empty_task)
+    empty_version = env.db.whole_versions.find_one({"_id": empty_result["current_version_id"]})
+    assert empty_version["instruction"] == "原照替换：可编辑海报"
 
 
 def test_same_original_can_replace_multiple_targets(env):
