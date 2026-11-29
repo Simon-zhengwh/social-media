@@ -289,7 +289,7 @@ export default function OriginalReplacementPanel({
 
   const submit = (kind: 'agent' | 'model') => {
     if (!canSubmit || lock.current) return
-    if (replacements.length < 1) { setError('请添加原照或选择 Logo'); return }
+    if (kind === 'model' && replacements.length < 1) { setError('请添加原照或选择 Logo'); return }
     if (replacements.length > 5) { setError('最多提交 5 项替换'); return }
     void perform(kind, async () => {
       const next = await createOriginalReplacement(task.id, task.current_version_id!, task.current_output_id!,
@@ -363,11 +363,13 @@ export default function OriginalReplacementPanel({
                 </div>
               </div>
             </div>
-          ) : (
+          ) : recordedMaterials.length > 0 ? (
             <div className="original-replacement-targets">
               {recordedMaterials.map((item, index) => <div key={`${index}-${item.asset_id}`}><img src={item.preview_url} alt={item.name} /><span>{item.target || '自动识别'}</span></div>)}
             </div>
-          )}
+          ) : !selected.split_all_elements ? (
+            <p className="original-replacement-mode">拆出当前海报照片</p>
+          ) : null}
           {selected.split_all_elements ? <p className="original-replacement-mode">全部拆分元素（含艺术字）</p> : null}
           {active(selected) && selected.kind !== 'model' ? <div className="replacement-status" role="status">{stages[selected.stage] || selected.stage} · 已等待 {Math.floor(elapsed / 60)} 分 {elapsed % 60} 秒<p>可继续修改海报或关闭页面，结果仍基于提交时的 v{selected.source_version}。</p></div> : null}
           {selected.error && selected.kind !== 'model' ? <div className="asset-notice asset-notice-error" role="alert"><p>{selected.error.message}</p>
@@ -592,8 +594,15 @@ export default function OriginalReplacementPanel({
               </div>
             </section>
           ) : null}
-          {replacements.length === 0 ? <p className="replacement-help">{poolOptions.length
-            ? '从素材池选入要替换的原照。' : '请先在设计需求中添加参考图或选择 Logo。'}</p> : null}
+          {photos.length === 0 && !splitAllElements && (poolOptions.length > 0 || replacements.length === 0) ? (
+            <p className="replacement-help">
+              {poolOptions.length > 0
+                ? (showLogo
+                    ? '未选替换原照：生成可编辑海报将拆出当前海报照片与 Logo，如需换图请从素材池选入。'
+                    : '未选替换原照：生成可编辑海报将直接拆出当前海报照片，如需换图或仅替换元素请从素材池选入。')
+                : '未选原照：生成可编辑海报将直接拆出当前海报照片；仅替换元素需先添加参考图或开启 Logo。'}
+            </p>
+          ) : null}
           {replacements.length > 5 ? <p className="original-replacement-warning" role="alert">最多提交 5 项，请移除部分原照或关闭 Logo。</p> : null}
           <div className="original-model-picker" role="radiogroup" aria-label="仅替换元素模型">
             {ORIGINAL_REPLACEMENT_MODELS.map((model) => {
@@ -607,7 +616,7 @@ export default function OriginalReplacementPanel({
             })}
           </div>
           <div className="original-replacement-actions">
-            <button type="button" className="mp-btn-secondary replacement-submit" disabled={Boolean(operation) || !canSubmit || replacements.length === 0 || replacements.length > 5}
+            <button type="button" className="mp-btn-secondary replacement-submit" disabled={Boolean(operation) || !canSubmit || replacements.length > 5}
               onClick={() => submit('agent')}>{operation === 'agent' ? '提交中…' : '生成可编辑海报'}</button>
             <button type="button" className="mp-btn-primary replacement-submit" disabled={Boolean(operation) || !canSubmit || replacements.length === 0 || replacements.length > 5}
               onClick={() => submit('model')}>{operation === 'model' ? '提交中…' : '仅替换元素'}</button>

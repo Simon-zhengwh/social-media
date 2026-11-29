@@ -662,13 +662,26 @@ def test_optional_position_reaches_agent_and_saved_version(env, target):
     assert version["model_input"]["images"][1]["role"] == "自动识别"
 
 
-@pytest.mark.parametrize("items", [[], [{"target": "牛肉", "asset_id": " "}],
+@pytest.mark.parametrize("items", [[{"target": "牛肉", "asset_id": " "}],
     [{"target": "牛" * 1001, "asset_id": "beef"}],
     [{"target": "牛肉", "asset_id": "beef"}] * 6])
 def test_invalid_replacement_selection_is_rejected(env, items):
     with pytest.raises(ValidationError):
         create(env, items)
     assert env.db.background_replace_tasks.count_documents({}) == 0
+
+
+def test_zero_original_editable_poster_is_allowed_while_model_requires_items(env):
+    with pytest.raises(ValidationError):
+        create(env, [], kind="model")
+    task = create(env, [])
+    complete(env, task)
+    prompt = env.client.triggers[0][1]
+    assert original_replacement_runner.EXTRACT_EXISTING_PHOTO_RULE in prompt
+    assert original_replacement_runner.EDITABLE_HTML_OUTPUT_RULE in prompt
+    result = apply(env, task)
+    version = env.db.whole_versions.find_one({"_id": result["current_version_id"]})
+    assert version["instruction"] == "原照替换：可编辑海报"
 
 
 def test_same_original_can_replace_multiple_targets(env):

@@ -300,7 +300,7 @@ class OriginalReplacementItem(BaseModel):
 
 class OriginalReplacementInput(BaseModel):
     source_asset_id: str = Field(min_length=1, max_length=128)
-    replacements: list[OriginalReplacementItem] = Field(min_length=1, max_length=5)
+    replacements: list[OriginalReplacementItem] = Field(default_factory=list, max_length=5)
     split_all_elements: bool = False
 
     @field_validator("source_asset_id", mode="before")
@@ -312,7 +312,7 @@ class OriginalReplacementInput(BaseModel):
 class WholeImageOriginalReplacementRequest(BaseModel):
     source_version_id: str = Field(min_length=1, max_length=128)
     source_output_id: str = Field(min_length=1, max_length=128)
-    replacements: list[OriginalReplacementItem] = Field(min_length=1, max_length=5)
+    replacements: list[OriginalReplacementItem] = Field(default_factory=list, max_length=5)
     split_all_elements: bool = False
     kind: Literal["agent", "model"] = "agent"
     # One click spends one model request; candidates not named here stay idle until asked for.
@@ -322,6 +322,12 @@ class WholeImageOriginalReplacementRequest(BaseModel):
     @classmethod
     def strip_source_ids(cls, value: Any) -> str:
         return str(value or "").strip()
+
+    @model_validator(mode="after")
+    def require_replacements_for_model(self) -> "WholeImageOriginalReplacementRequest":
+        if self.kind == "model" and not self.replacements:
+            raise ValueError("仅替换元素至少需要 1 项替换原照或 Logo")
+        return self
 
 
 class LogoBoxPayload(BaseModel):

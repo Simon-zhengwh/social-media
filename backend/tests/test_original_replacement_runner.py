@@ -112,13 +112,34 @@ def test_automatic_and_explicit_targets_keep_their_image_mapping(env):
     assert result["status"] == "succeeded"
 
 
-@pytest.mark.parametrize("items", [[], [{"target": "牛肉", "asset_id": " "}],
+@pytest.mark.parametrize("items", [[{"target": "牛肉", "asset_id": " "}],
     [{"target": "牛" * 1001, "asset_id": "beef"}],
     [{"target": "牛肉", "asset_id": "missing"}], [{"target": "牛肉", "asset_id": "beef"}] * 6])
 def test_invalid_replacements_are_rejected(env, items):
     with pytest.raises(env.service.OriginalReplacementError):
         env.service.create_task(env.db, whole_task_id="whole_test", source_asset_id="source", replacements=items)
     assert env.db.background_replace_tasks.count_documents({}) == 0
+
+
+def test_zero_photo_editable_poster_extracts_existing_photos_and_model_rejects_empty(env):
+    with pytest.raises(env.service.OriginalReplacementError):
+        env.service.create_task(env.db, whole_task_id="whole_test", source_asset_id="source",
+                                replacements=[], metadata={"kind": "model"})
+    zero_task = env.service.create_task(env.db, whole_task_id="whole_test", source_asset_id="source", replacements=[])
+    zero_result = run(env, zero_task)
+    assert zero_result["status"] == "succeeded"
+    assert env.client.triggers[0][1] == (
+        f"帮我{env.service.EXTRACT_EXISTING_PHOTO_RULE}\n{env.service.EDITABLE_HTML_OUTPUT_RULE}\n\n"
+        "https://example.com/input-1.png"
+    )
+    logo_only = env.service.create_task(env.db, whole_task_id="whole_test", source_asset_id="source",
+                                        replacements=[{"target": "Logo", "asset_id": "beef"}])
+    logo_result = run(env, logo_only)
+    assert logo_result["status"] == "succeeded"
+    logo_prompt = env.client.triggers[1][1]
+    assert f"帮我把图1的Logo替换成图2，同时{env.service.EXTRACT_EXISTING_PHOTO_RULE}" in logo_prompt
+    assert "拆出照片图层与 Logo 图层" in logo_prompt
+    assert "只额外拆出 Logo" not in logo_prompt
 
 
 def test_missing_source_and_non_image_are_rejected(env):

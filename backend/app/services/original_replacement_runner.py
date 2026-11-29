@@ -31,6 +31,10 @@ EDITABLE_HTML_OUTPUT_RULE = (
     "本次为 ORIGINAL_REPLACEMENT（HTML 类）任务，不要走 ELEMENT_REPLACEMENT 或 --element-only 单图路径；"
     "请交付离线可编辑 editor.html 以及与图1同尺寸的不透明最终 PNG（final.png）。"
 )
+EXTRACT_EXISTING_PHOTO_RULE = (
+    "将图1中现有的照片/主体区域拆成可独立移动、缩放和替换的照片图层（保留原有摄影内容与文字、装饰等其余固定设计），"
+    "不要把现有照片锁死在固定层中。"
+)
 HTML_MISSING_ERROR = "该运行未返回 HTML 编辑器。"
 _UNSUPPORTED_FORMAT_MESSAGE = "不支持此格式"
 
@@ -100,6 +104,8 @@ def create_task(db: Any, *, source_asset_id: str, whole_task_id: str, replacemen
                                            split_all_elements=split_all_elements)
     except ValidationError as exc:
         raise OriginalReplacementError("invalid_input", "请选择原图和 1–5 项替换图片", 422) from exc
+    if (metadata or {}).get("kind") == "model" and not payload.replacements:
+        raise OriginalReplacementError("invalid_input", "请选择原图和 1–5 项替换图片", 422)
     source = _asset(db, payload.source_asset_id)
     if source["width"] <= 0 or source["height"] <= 0:
         raise OriginalReplacementError("reference_invalid", "原图尺寸无效，请重新上传", 422)
@@ -171,15 +177,29 @@ def _build_input(db: Any, settings: Settings, store: ObjectStore, client: CoreAI
             clause = (f"把图1的整张摄影底图（包括照片中的主体和场景）替换成图{image_number}，"
                       "保留图1的文字、Logo、笔刷、贴纸、装饰和原有排版，保持图1的画布尺寸不变")
         clauses.append(clause)
-    instruction = "帮我" + "，并且".join(clauses) + "\n" + EDITABLE_HTML_OUTPUT_RULE
+    photo_items = [item for item in data["replacements"] if item["target"].casefold() != "logo"]
+    if clauses and photo_items:
+        instruction = "帮我" + "，并且".join(clauses) + "\n" + EDITABLE_HTML_OUTPUT_RULE
+    elif clauses:
+        instruction = (
+            "帮我" + "，并且".join(clauses) + "，同时" + EXTRACT_EXISTING_PHOTO_RULE
+            + "\n" + EDITABLE_HTML_OUTPUT_RULE
+        )
+    else:
+        instruction = "帮我" + EXTRACT_EXISTING_PHOTO_RULE + "\n" + EDITABLE_HTML_OUTPUT_RULE
     for item in data["replacements"]:
         if item["target"].casefold() == "logo":
             image_number = image_ids.index(item["asset_id"]) + 1
+            scope_rule = (
+                "未要求全部拆层时，只额外拆出 Logo，其他未指定设计保持固定。"
+                if photo_items
+                else "未要求全部拆层时，拆出照片图层与 Logo 图层，其他文字和固定设计保持固定。"
+            )
             instruction += (
                 f"\n图{image_number}的 Logo 原文件须作为 HTML 中的独立可替换图层，标记 role=logo，"
                 "不与文字、笔刷或固定设计层合并；保留原文件的完整图案、颜色与透明度，不重绘或裁切 Logo。"
                 "移除固定层中的旧 Logo，保留周围设计和衬底；提供选择 Logo、移动、等比缩放及“更换 Logo”入口。"
-                "未要求全部拆层时，只额外拆出 Logo，其他未指定设计保持固定。"
+                f"{scope_rule}"
             )
     if data.get("split_all_elements", False):
         logo_layer = "" if task.get("logo_reference") else "、Logo"

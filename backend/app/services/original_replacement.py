@@ -673,7 +673,8 @@ def apply(db: Any, task_id: str, replacement_id: str, *, expected_current_versio
         model_input = {"channel": "agent", "endpoint": f"/api/runs/agent/{replacement.get('agent_id')}/trigger",
                        "model": replacement.get("agent_id") or "", "prompt": replacement.get("agent_input") or "",
                        "parameters": {"run_id": replacement.get("run_id"), "split_all_elements": split_all_elements}, "images": images}
-        instruction = "原照替换：" + "、".join(item["target"] or "自动识别" for item in replacement["replacements"])
+        targets = "、".join(item["target"] or "自动识别" for item in replacement["replacements"])
+        instruction = f"原照替换：{targets}" if targets else "原照替换：可编辑海报"
         if split_all_elements:
             instruction += "；全部拆分元素（含艺术字）"
         if candidate:
