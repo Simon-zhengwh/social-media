@@ -1456,14 +1456,14 @@ def test_create_series_route_returns_groups(tmp_path):
     assert len(background.tasks) == 1 and background.tasks[0].func is poster_series_round.run_generation
 
 
-def test_create_series_route_checks_canvas_for_every_model_before_queuing(tmp_path):
+def test_create_series_route_accepts_seedream_on_four_by_five(tmp_path):
     from app.routes import poster_series as routes
 
     settings = _settings(tmp_path)
     db = mongomock.MongoClient().db
     store = LocalObjectStore(settings.storage_path / "objects")
     _asset(db, store, "asset-1", "图")
-    request = _request(db, settings, store)
+    request = _request(db, settings, store, FakeCoreAI())
     background = BackgroundTasks()
     payload = _payload(
         platform_id="instagram", placement_id="portrait", reference_asset_ids=["asset-1"],
@@ -1473,15 +1473,14 @@ def test_create_series_route_checks_canvas_for_every_model_before_queuing(tmp_pa
         ],
     )
 
-    with pytest.raises(HTTPException) as error:
-        routes.create_series_run("workspace-1", payload, request, background)
+    result = routes.create_series_run("workspace-1", payload, request, background)
 
-    assert error.value.status_code == 422
-    assert "不支持 4:5" in error.value.detail
-    assert db.whole_workspace_modes.count_documents({}) == 0
-    assert db.whole_series_runs.count_documents({}) == 0
-    assert db.whole_series_groups.count_documents({}) == 0
-    assert not background.tasks
+    assert result["mode"] == "series"
+    assert [group["image_model"] for group in result["groups"]] == [
+        "minimax-h3-image-edit",
+        "seedream-5.5-image-to-image",
+    ]
+    assert len(background.tasks) == 1
 
 
 def test_create_series_route_leaves_image_count_to_the_agent(tmp_path):

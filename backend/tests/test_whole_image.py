@@ -127,19 +127,19 @@ def _generate(db, settings, store, client, prompt="夏日冰美式海报"):
 
 @pytest.mark.parametrize("model", ["seedream-5-pro-image-to-image", "seedream-5.5-image-to-image"])
 @pytest.mark.parametrize("canvas", [{"ratio": "4:5"}, {"platform_id": "instagram"}])
-def test_create_task_rejects_seedream_for_four_by_five(settings, store, model, canvas):
+def test_create_task_accepts_seedream_for_four_by_five(settings, store, model, canvas):
     db = mongomock.MongoClient().db
     request = _request(db, settings, store, FakeCoreAI())
     background = BackgroundTasks()
     payload = WholeImageTaskCreate(prompt="海报", image_model=model, **canvas)
 
-    with pytest.raises(HTTPException) as error:
-        whole_routes.create_task(payload, request, background)
+    result = whole_routes.create_task(payload, request, background)
 
-    assert error.value.status_code == 422
-    assert "不支持 4:5" in error.value.detail
-    assert db.whole_tasks.count_documents({}) == 0
-    assert not background.tasks
+    assert result["status"] == "queued"
+    assert result["input"]["ratio"] == "4:5"
+    assert result["input"]["image_model"] == model
+    assert db.whole_tasks.count_documents({}) == 1
+    assert len(background.tasks) == 1
 
 
 @pytest.mark.parametrize(("model", "ratio"), [

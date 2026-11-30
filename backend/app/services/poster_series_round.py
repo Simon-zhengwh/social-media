@@ -13,7 +13,6 @@ from pymongo.errors import DuplicateKeyError
 
 from app.schemas import PosterSeriesRunCreate, WholeImageTaskCreate, gateway_model_name
 from app.services import poster_costs, poster_series as series, whole_image
-from app.services.canvas import image_model_supports_canvas
 from app.services.core_ai import AgentArtifact
 
 
@@ -43,10 +42,6 @@ def create_run(
     ))
     template_input = template["input"]
     canvas = template["canvas"]
-    for spec in models:
-        model = spec["image_model"]
-        if not image_model_supports_canvas(model, canvas["width"], canvas["height"]):
-            raise series.SeriesError("unsupported_format", f"图片模型 {model} 不支持 {template_input['ratio']} 画幅", 422)
     references = list(template_input.get("reference_asset_ids") or references)
     style_references = list(template_input.get("style_reference_asset_ids") or payload.style_reference_asset_ids)
     logo_id = template_input.get("logo_asset_id") or payload.logo_asset_id

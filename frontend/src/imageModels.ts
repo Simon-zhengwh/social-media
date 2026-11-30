@@ -13,7 +13,7 @@ export const ORIGINAL_REPLACEMENT_MODELS: ImageModel[] = [
  * operator can crop the result back to the canvas.
  */
 export function defaultReplacementModel(ratio?: Ratio): ImageModel {
-  return ORIGINAL_REPLACEMENT_MODELS.find((model) => !ratio || imageModelSupportsRatio(model, ratio))
+  return ORIGINAL_REPLACEMENT_MODELS.find((model) => !ratio || replacementModelSupportsRatio(model, ratio))
     ?? ORIGINAL_REPLACEMENT_MODELS[0]
 }
 
@@ -26,22 +26,27 @@ export function normalizeImageModel(model?: string | null): string {
 export type ImageModelOption = {
   value: ImageModel
   label: string
-  unsupportedRatios?: Ratio[]
+  /** Ratios where "仅替换元素" keeps the model's own ratio and crops back to the poster canvas. */
+  cropRequiredRatios?: Ratio[]
 }
 
 export const IMAGE_MODEL_OPTIONS: ImageModelOption[] = [
   { value: 'gpt-image-2.5-sunburst', label: 'GPT Image 2.5' },
   { value: 'gemini-3-pro-image', label: 'Gemini 3 Pro Image' },
   { value: 'gemini-3.1-flash-image', label: 'Gemini 3.1 Flash Image' },
-  { value: 'seedream-5-pro-image-to-image', label: 'Seedream 5 Pro', unsupportedRatios: ['4:5'] },
-  { value: 'seedream-5.5-image-to-image', label: 'Seedream 5.5', unsupportedRatios: ['4:5'] },
+  { value: 'seedream-5-pro-image-to-image', label: 'Seedream 5 Pro', cropRequiredRatios: ['4:5'] },
+  { value: 'seedream-5.5-image-to-image', label: 'Seedream 5.5', cropRequiredRatios: ['4:5'] },
   // MiniMax H3 also goes through the core-ai gateway; only the model id differs.
   { value: 'minimax-h3-image-edit', label: 'MiniMax H3' },
 ]
 
-export function imageModelSupportsRatio(model: ImageModel, ratio: Ratio) {
+export function imageModelSupportsRatio(_model: ImageModel, _ratio: Ratio) {
+  return true
+}
+
+export function replacementModelSupportsRatio(model: ImageModel, ratio: Ratio) {
   const option = IMAGE_MODEL_OPTIONS.find(item => item.value === normalizeImageModel(model))
-  return !option?.unsupportedRatios?.includes(ratio)
+  return !option?.cropRequiredRatios?.includes(ratio)
 }
 
 const CANVAS_RATIO_PAIRS: readonly [Ratio, number][] = [

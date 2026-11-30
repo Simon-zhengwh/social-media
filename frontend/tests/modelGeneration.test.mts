@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { IMAGE_MODEL_OPTIONS, ORIGINAL_REPLACEMENT_MODELS, canvasRatioOf, defaultReplacementModel,
-  imageModelSupportsRatio } from '../src/imageModels.ts'
+  imageModelSupportsRatio, replacementModelSupportsRatio } from '../src/imageModels.ts'
 import { defaultModelCounts, restoreModelCounts, mergeCandidates, modelGenerationState, submitModelRound,
   candidateForModel, candidateRounds, normalizeModelCount, imageModelLabel } from '../src/modelGeneration.ts'
 import type { WholeImageTask } from '../src/types.ts'
@@ -11,10 +11,11 @@ const seed = 'seedream-5-pro-image-to-image'
 const minimax = 'minimax-h3-image-edit'
 const legacyMinimax = 'minimax-h3-image'
 
-test('4:5 disables both Seedream models and 3:4 makes them available again', () => {
-  const unsupported = IMAGE_MODEL_OPTIONS.filter(({ value }) => !imageModelSupportsRatio(value, '4:5'))
-  assert.deepEqual(unsupported.map(({ value }) => value), [seed, 'seedream-5.5-image-to-image'])
-  assert.ok(unsupported.every(({ value }) => imageModelSupportsRatio(value, '3:4')))
+test('4:5 allows both Seedream models for generation while keeping crop-after-generate in 仅替换元素', () => {
+  assert.ok(IMAGE_MODEL_OPTIONS.every(({ value }) => imageModelSupportsRatio(value, '4:5')))
+  const cropRequired = IMAGE_MODEL_OPTIONS.filter(({ value }) => !replacementModelSupportsRatio(value, '4:5'))
+  assert.deepEqual(cropRequired.map(({ value }) => value), [seed, 'seedream-5.5-image-to-image'])
+  assert.ok(cropRequired.every(({ value }) => replacementModelSupportsRatio(value, '3:4')))
 })
 
 test('仅替换元素 keeps all three models and defaults to one that fits the canvas', () => {

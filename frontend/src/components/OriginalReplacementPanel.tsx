@@ -4,7 +4,7 @@ import type { Asset, BrandLogoImage, ImageModel, LogoOverlayBox, OriginalReplace
 import { parseServerDate } from '../time'
 import { assetDisplayName } from '../assetNames'
 import { imageModelLabel } from '../modelGeneration'
-import { ORIGINAL_REPLACEMENT_MODELS, canvasRatioOf, defaultReplacementModel, imageModelSupportsRatio } from '../imageModels'
+import { ORIGINAL_REPLACEMENT_MODELS, canvasRatioOf, defaultReplacementModel, replacementModelSupportsRatio } from '../imageModels'
 import { ZoomableImage } from './ImageLightbox'
 import { compositeLogoPng } from '../logoOverlay'
 import PosterCropDialog from './PosterCropDialog'
@@ -607,7 +607,7 @@ export default function OriginalReplacementPanel({
           <div className="original-model-picker" role="radiogroup" aria-label="仅替换元素模型">
             {ORIGINAL_REPLACEMENT_MODELS.map((model) => {
               const label = imageModelLabel(model)
-              const needsCrop = Boolean(replacementRatio && !imageModelSupportsRatio(model, replacementRatio))
+              const needsCrop = Boolean(replacementRatio && !replacementModelSupportsRatio(model, replacementRatio))
               return <button key={model} type="button" role="radio" aria-checked={model === candidateModel}
                 className={`original-model-option${model === candidateModel ? ' is-selected' : ''}`}
                 title={needsCrop ? `${label}不支持 ${replacementRatio}，将先生成再裁剪` : undefined}
