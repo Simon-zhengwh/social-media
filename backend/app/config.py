@@ -95,6 +95,8 @@ class Settings(BaseSettings):
     video_filter_ffmpeg_timeout_seconds: int = 300
     video_proxy_hw_encoder: str = "auto"
     video_export_quality: str = "original"
+    video_filter_uat_am_base_url: str = "https://am.connexup-uat.net"
+    am_console_base_url: str = ""
 
     am_base_url: str = "https://am.connexup-uat.net"
     am_timeout_seconds: int = 30

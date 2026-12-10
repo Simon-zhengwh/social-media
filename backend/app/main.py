@@ -45,6 +45,7 @@ from app.services import (
 )
 from app.services import material_filter_files, material_filter_uat_sync
 from app.services import material_filters as material_filter_store
+from app.services import video_filter_uat_sync
 from app.services import video_filters as video_filter_store
 from app.services import media_migration as media_migration_service
 from app.services.am_client import AMClient
@@ -158,7 +159,10 @@ def _initialize_indexes(db, settings=None) -> None:
     db.video_filter_clips.create_index([("merchant_id", 1), ("scheme_id", 1), ("effective_decision", 1), ("created_at", -1)])
     db.video_filter_clips.create_index([("merchant_id", 1), ("scheme_id", 1), ("manual_pick", 1), ("picked_at", -1)])
     db.video_filter_clips.create_index([("merchant_id", 1), ("scheme_id", 1), ("group_id", 1)])
+    db.video_filter_clips.create_index([("merchant_id", 1), ("scheme_id", 1), ("uat_am_media_library_id", 1)])
     db.video_filter_clips.create_index([("merchant_id", 1), ("folder_id", 1)])
+    db.video_filter_syncs.create_index([("merchant_id", 1), ("scheme_id", 1), ("created_at", -1)])
+    db.video_filter_syncs.create_index([("status", 1), ("merchant_id", 1)])
     db[asset_index_store.RECORD_COLLECTION].create_index([("merchant_id", 1), ("description_status", 1)])
     db[asset_index_store.RECORD_COLLECTION].create_index([("merchant_id", 1), ("created_at", -1)])
     db[asset_index_store.RUN_COLLECTION].create_index([("merchant_id", 1), ("created_at", -1)])
@@ -274,11 +278,15 @@ def _mark_material_filter_runs_interrupted(app: FastAPI) -> None:
 
 def _mark_video_filter_runs_interrupted(app: FastAPI) -> None:
     raw = app.state.raw_db
-    merchant_ids = raw.video_filter_runs.distinct(
+    merchant_ids = set(raw.video_filter_runs.distinct(
         "merchant_id", {"status": {"$in": ["queued", "running"]}}
-    )
+    )) | set(raw.video_filter_syncs.distinct(
+        "merchant_id", {"status": {"$in": ["queued", "running"]}}
+    ))
     for merchant_id in sorted(str(value) for value in merchant_ids if value):
-        video_filter_store.mark_scheme_interrupted(ScopedDatabase(raw, merchant_id))
+        db = ScopedDatabase(raw, merchant_id)
+        video_filter_store.mark_scheme_interrupted(db)
+        video_filter_uat_sync.mark_interrupted(db)
 
 
 def _mark_media_migration_jobs_interrupted(app: FastAPI) -> None:

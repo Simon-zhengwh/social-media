@@ -1037,6 +1037,32 @@ def transcode_proxy_clip(
     return f"proxies/{name}"
 
 
+def technical_info_from_dict(raw: dict[str, Any]) -> VideoTechnicalInfo:
+    """Reconstruct ``VideoTechnicalInfo`` from a persisted ``tech_info`` dict."""
+    w = int(raw.get("width") or 0)
+    h = int(raw.get("height") or 0)
+    return VideoTechnicalInfo(
+        duration_sec=float(raw.get("duration_sec") or 0.0),
+        codec_name=str(raw.get("codec_name") or ""),
+        pix_fmt=str(raw.get("pix_fmt") or ""),
+        color_transfer=str(raw.get("color_transfer") or ""),
+        color_primaries=str(raw.get("color_primaries") or ""),
+        color_space=str(raw.get("color_space") or ""),
+        is_hdr=bool(raw.get("is_hdr")),
+        raw_width=int(raw.get("raw_width") or w),
+        raw_height=int(raw.get("raw_height") or h),
+        rotation=int(raw.get("rotation") or 0),
+        width=w,
+        height=h,
+        orientation=str(raw.get("orientation") or "landscape"),
+        aspect_ratio=str(raw.get("aspect_ratio") or "16:9"),
+        fps=float(raw.get("fps") or 0.0),
+        fps_str=str(raw.get("fps_str") or ""),
+        has_audio=bool(raw.get("has_audio", True)),
+        audio_codec=str(raw.get("audio_codec") or ""),
+    )
+
+
 def transcode_hd_clip(
     source_path: str | Path,
     output_dir: str | Path,
@@ -1073,6 +1099,74 @@ def transcode_hd_clip(
             except OSError:
                 pass
     return target
+
+
+def export_video_clip(
+    source_path: str | Path,
+    output_dir: str | Path,
+    file_name: str,
+    info: VideoTechnicalInfo | None = None,
+    *,
+    start_sec: float,
+    end_sec: float,
+    quality: str = "original",
+    temp_dir: str | Path | None = None,
+    stage_source_locally: bool | None = None,
+    max_source_bytes: int = 0,
+    timeout_seconds: int = 300,
+) -> tuple[Path, str, VideoTechnicalInfo]:
+    """Export one clip from local or SMB source, staging remote files in 4MB chunks first."""
+    src = Path(source_path)
+    should_stage = bool(stage_source_locally) if stage_source_locally is not None else is_remote_source_path(src)
+    staged_path: Path | None = None
+    auto_temp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if should_stage:
+            if temp_dir is not None:
+                stage_root = files.ensure_local_directory(temp_dir)
+            else:
+                auto_temp_ctx = tempfile.TemporaryDirectory(prefix="vstage_")
+                stage_root = Path(auto_temp_ctx.name)
+            suffix = src.suffix.lower() if src.suffix else ".mp4"
+            staged_path, _, _, _ = copy_source_to_local_temp(
+                src,
+                stage_root,
+                temp_name=f"{uuid.uuid4().hex[:12]}{suffix}",
+                compute_sha256=False,
+                max_bytes=max_source_bytes,
+                chunk_size=_SHA_CHUNK,
+            )
+            working_path: Path = staged_path
+        else:
+            working_path = src
+
+        resolved_info = info if info is not None else probe_video(working_path)
+        resolved_quality = normalize_video_export_quality(quality)
+        mode = determine_export_mode(
+            resolved_info,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            quality=resolved_quality,
+        )
+        exported_path = transcode_hd_clip(
+            working_path,
+            output_dir,
+            file_name,
+            resolved_info,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            quality=resolved_quality,
+            timeout_seconds=timeout_seconds,
+        )
+        return exported_path, mode, resolved_info
+    finally:
+        if staged_path is not None and os.path.exists(files.long_path(staged_path)):
+            try:
+                os.unlink(files.long_path(staged_path))
+            except OSError:
+                pass
+        if auto_temp_ctx is not None:
+            auto_temp_ctx.cleanup()
 
 
 def write_thumbnail_jpeg(

@@ -10,6 +10,7 @@ import {
   getVideoFilterDefaults,
   getVideoFilterRun,
   getVideoFilterScheme,
+  getVideoFilterUatSync,
   listVideoFilterClips,
   listVideoFilterFolders,
   listVideoFilterMenus,
@@ -21,6 +22,7 @@ import {
   reviewVideoClip,
   setVideoClipPick,
   startVideoFilterRun,
+  startVideoFilterUatSync,
   updateVideoClipMetadata,
   videoFilterCsvExportPath,
   type VideoFilterSort,
@@ -35,6 +37,8 @@ import type {
   VideoFilterRule,
   VideoFilterRun,
   VideoFilterScheme,
+  VideoFilterSync,
+  VideoFilterSyncScope,
 } from '../types'
 import {
   buildRuleLabelMap,
@@ -159,6 +163,13 @@ export default function VideoMaterialFilterPage() {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [exportResult, setExportResult] = useState<VideoFilterExportResult | null>(null)
+  const [syncOpen, setSyncOpen] = useState(false)
+  const [syncCookie, setSyncCookie] = useState('')
+  const [syncScope, setSyncScope] = useState<VideoFilterSyncScope>('curated')
+  const [syncLimit, setSyncLimit] = useState(50)
+  const [sync, setSync] = useState<VideoFilterSync | null>(null)
+  const [syncBusy, setSyncBusy] = useState(false)
+  const [syncError, setSyncError] = useState<string | null>(null)
 
   const clipsTicketRef = useRef(0)
   const activeFolder = folders.find((f) => f.id === activeFolderId) ?? null
@@ -304,6 +315,35 @@ export default function VideoMaterialFilterPage() {
     }, 2500)
     return () => window.clearInterval(timer)
   }, [run, runActive, activeSchemeId, loadClips])
+
+  useEffect(() => {
+    if (!sync || (sync.status !== 'queued' && sync.status !== 'running')) return
+    const syncId = sync.id
+    let cancelled = false
+    const timer = window.setInterval(() => {
+      void getVideoFilterUatSync(syncId)
+        .then((next) => {
+          if (cancelled) return
+          setSync(next)
+          if (next.status !== 'queued' && next.status !== 'running') {
+            window.clearInterval(timer)
+            setNotice(
+              `UAT 媒体库同步结束：上传 ${next.counters.uploaded}，失败 ${next.counters.failed}`,
+            )
+            if (activeSchemeId) void loadClips(activeSchemeId)
+          }
+        })
+        .catch((reason: unknown) => {
+          if (cancelled) return
+          setSyncError(errMsg(reason))
+          window.clearInterval(timer)
+        })
+    }, 2000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [sync, activeSchemeId, loadClips])
 
   const openCreateScheme = async (mode: 'create' | 'clone') => {
     const defs = defaults ?? (await getVideoFilterDefaults())
@@ -492,6 +532,29 @@ export default function VideoMaterialFilterPage() {
     }
   }
 
+  const startUatSync = async (dryRun: boolean) => {
+    if (!detail) return
+    if (!dryRun && !syncCookie.trim()) {
+      setSyncError('请先粘贴 AMSessionId 会话 Cookie')
+      return
+    }
+    setSyncBusy(true)
+    setSyncError(null)
+    try {
+      const started = await startVideoFilterUatSync(detail.id, {
+        cookie: syncCookie.trim(),
+        scope: syncScope,
+        limit: syncScope === 'curated' ? syncLimit : 0,
+        dry_run: dryRun,
+      })
+      setSync(started)
+    } catch (reason) {
+      setSyncError(errMsg(reason))
+    } finally {
+      setSyncBusy(false)
+    }
+  }
+
   const togglePick = async (clip: VideoFilterClip) => {
     setBusyId(clip.id)
     try {
@@ -614,6 +677,21 @@ export default function VideoMaterialFilterPage() {
             </span>
             {clip.manual_pick ? <span className="mf-badge is-picked">已入选</span> : null}
             {clip.export_status === 'exported' ? <span className="mf-badge is-synced">已导出</span> : null}
+            {clip.uat_am_media_library_id ? (
+              clip.uat_am_media_url ? (
+                <a
+                  className="mf-badge is-synced"
+                  href={clip.uat_am_media_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={clip.uat_synced_at ? `已同步 UAT · ${clip.uat_synced_at}` : '已同步 UAT'}
+                >
+                  已同步 UAT
+                </a>
+              ) : (
+                <span className="mf-badge is-synced">已同步 UAT</span>
+              )
+            ) : null}
           </div>
 
           {issueRules.length ? (
@@ -705,6 +783,7 @@ export default function VideoMaterialFilterPage() {
           ) : null}
 
           {clip.error ? <p className="mf-error">{clip.error}</p> : null}
+          {clip.uat_sync_error ? <p className="mf-error">UAT 同步失败：{clip.uat_sync_error}</p> : null}
 
           {editingClip?.id === clip.id ? (
             <div className="vmf-edit-box">
@@ -960,6 +1039,17 @@ export default function VideoMaterialFilterPage() {
                 <button type="button" className="mp-btn-primary" onClick={() => void handleExportPicked()} disabled={busyAction}>
                   导出已入选切片包
                 </button>
+                <button
+                  type="button"
+                  className="mp-btn-secondary"
+                  onClick={() => {
+                    setSyncOpen((v) => !v)
+                    setSyncError(null)
+                  }}
+                  aria-expanded={syncOpen}
+                >
+                  同步到 UAT 媒体库
+                </button>
                 <a className="mp-btn-secondary" href={videoFilterCsvExportPath(detail.id)}>
                   导出 CSV
                 </a>
@@ -970,6 +1060,149 @@ export default function VideoMaterialFilterPage() {
           {exportResult ? (
             <div className="mf-notice">
               导出完成：{exportResult.count} 条{exportResult.export_quality === '1080p' ? '1080p ' : '原画质'}切片 · <code>{exportResult.directory}</code>
+            </div>
+          ) : null}
+
+          {detail && syncOpen ? (
+            <div className="mf-card mf-sync">
+              <div className="mf-sync-head">
+                <div>
+                  <span className="mf-kicker">原画质同步</span>
+                  <h3>同步到 UAT 媒体库</h3>
+                </div>
+                <button
+                  type="button"
+                  className="mf-icon-button"
+                  aria-label="关闭同步面板"
+                  onClick={() => setSyncOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+              <div className="mf-form-row">
+                <label className="mf-sync-cookie">
+                  AM 会话 Cookie
+                  <input
+                    type="password"
+                    value={syncCookie}
+                    onChange={(e) => setSyncCookie(e.target.value)}
+                    placeholder="AMSessionId=…"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </label>
+                <label className="mf-sync-cookie">
+                  选片范围
+                  <select
+                    value={syncScope}
+                    onChange={(e) => setSyncScope(e.target.value as VideoFilterSyncScope)}
+                  >
+                    <option value="curated">精选 {syncLimit} 条（均衡挑片）</option>
+                    <option value="picked">仅已入选</option>
+                    <option value="all_passed">全部通过</option>
+                  </select>
+                </label>
+                {syncScope === 'curated' ? (
+                  <label className="mf-sync-cookie">
+                    精选数量
+                    <input
+                      type="number"
+                      min={1}
+                      max={200}
+                      value={syncLimit}
+                      onChange={(e) => setSyncLimit(Math.max(1, Number(e.target.value) || 50))}
+                    />
+                  </label>
+                ) : null}
+              </div>
+              {syncError ? <p className="mf-error">{syncError}</p> : null}
+              <div className="mf-inline-actions">
+                <button
+                  type="button"
+                  className="mp-btn-secondary"
+                  onClick={() => void startUatSync(true)}
+                  disabled={syncBusy || sync?.status === 'running'}
+                >
+                  预览清单（Dry-Run）
+                </button>
+                <button
+                  type="button"
+                  className="mp-btn-primary"
+                  onClick={() => void startUatSync(false)}
+                  disabled={syncBusy || sync?.status === 'running'}
+                >
+                  {sync?.status === 'running' ? '同步中…' : '开始原画质同步'}
+                </button>
+                {sync && (sync.status === 'succeeded' || sync.status === 'partial' || sync.status === 'failed') ? (
+                  <button type="button" className="mf-text-button" onClick={() => setSync(null)}>
+                    清除结果
+                  </button>
+                ) : null}
+              </div>
+
+              {sync ? (
+                <div className="mf-sync-progress">
+                  <div className="mf-progress">
+                    <div className="mf-progress-track">
+                      <span
+                        style={{
+                          width: `${
+                            sync.counters.total > 0
+                              ? Math.min(100, Math.round((sync.counters.done / sync.counters.total) * 100))
+                              : 0
+                          }%`,
+                        }}
+                      />
+                    </div>
+                    <div className="mf-progress-meta">
+                      <strong>
+                        {sync.dry_run
+                          ? `共 ${sync.counters.total} 条`
+                          : `${sync.counters.done} / ${sync.counters.total}`}
+                      </strong>
+                      {sync.dry_run && sync.summary?.estimated_total_gb !== undefined ? (
+                        <span>预估体积 {sync.summary.estimated_total_gb.toFixed(3)} GB</span>
+                      ) : (
+                        <>
+                          <span>已上传 {sync.counters.uploaded}</span>
+                          <span>失败 {sync.counters.failed}</span>
+                        </>
+                      )}
+                      {sync.current ? <span className="mf-progress-live">正在处理：{sync.current}</span> : null}
+                    </div>
+                  </div>
+                  {sync.dry_run && sync.summary?.category_counts ? (
+                    <div className="vmf-dim-line">
+                      <span>大类：{Object.entries(sync.summary.category_counts).map(([k, v]) => `${k} ${v}`).join(' · ')}</span>
+                      {sync.summary.orientation_counts ? (
+                        <span>· 画幅：{Object.entries(sync.summary.orientation_counts).map(([k, v]) => `${ORIENTATION_LABEL[k] ?? k} ${v}`).join(' · ')}</span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {sync.error ? <p className="mf-error">{sync.error}</p> : null}
+                  {sync.items.length ? (
+                    <ul className="mf-sync-items">
+                      {sync.items.map((item, idx) => (
+                        <li key={`${item.clip_id ?? item.name}-${idx}`} className={`is-${item.status}`}>
+                          <strong>{item.filename || item.name}</strong>
+                          <span>
+                            {item.category ? `${item.category}` : ''}
+                            {item.orientation ? ` · ${ORIENTATION_LABEL[item.orientation] ?? item.orientation}` : ''}
+                            {item.export_mode ? ` · ${item.export_mode}` : ''}
+                          </span>
+                          <em>
+                            {item.status === 'uploaded'
+                              ? '已上传'
+                              : item.status === 'planned'
+                                ? `${item.resolution || ''}`
+                                : item.message || '失败'}
+                          </em>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
 

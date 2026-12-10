@@ -53,6 +53,8 @@ import type {
   VideoFilterRule,
   VideoFilterRun,
   VideoFilterScheme,
+  VideoFilterSync,
+  VideoFilterSyncScope,
 } from './types'
 
 
@@ -1596,6 +1598,34 @@ export async function exportPickedVideoClips(schemeId: string): Promise<VideoFil
   return parseResponse(await apiFetch(
     `/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}/export-picked`,
     { method: 'POST' },
+  ))
+}
+
+export async function startVideoFilterUatSync(
+  schemeId: string,
+  payload: {
+    cookie?: string
+    scope: VideoFilterSyncScope
+    limit?: number
+    dry_run?: boolean
+    force?: boolean
+    am_base_url?: string
+    send_keywords?: boolean
+  },
+): Promise<VideoFilterSync> {
+  return parseResponse<VideoFilterSync>(await apiFetch(
+    `/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}/sync-uat`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  ))
+}
+
+export async function getVideoFilterUatSync(syncId: string): Promise<VideoFilterSync> {
+  return parseResponse<VideoFilterSync>(await apiFetch(
+    `/api/video-material-filters/syncs/${encodeURIComponent(syncId)}`,
   ))
 }
 

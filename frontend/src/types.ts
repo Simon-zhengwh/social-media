@@ -1095,11 +1095,68 @@ export type VideoFilterClip = {
   token_usage: Record<string, number>
   export_status: string
   hd_output_name: string | null
+  uat_am_media_library_id?: string | null
+  uat_am_media_url?: string | null
+  uat_synced_at?: string | null
+  uat_sync_error?: string | null
   error: string | null
   thumbnail_url: string | null
   proxy_url: string | null
   created_at: string
   updated_at: string
+}
+
+export type VideoFilterSyncScope = 'picked' | 'curated' | 'all_passed'
+
+export type VideoFilterSyncItem = {
+  clip_id?: string
+  name: string
+  filename?: string
+  asset_name?: string
+  media_id?: string
+  status: 'uploaded' | 'failed' | 'planned' | 'skipped'
+  category?: string
+  orientation?: string
+  resolution?: string
+  resolution_tier?: string
+  duration_sec?: number
+  quality_score?: number
+  export_mode?: string
+  estimated_bytes?: number
+  tags?: string[]
+  keywords?: string[]
+  message?: string
+}
+
+export type VideoFilterSync = {
+  id: string
+  scheme_id: string
+  status: 'queued' | 'running' | 'succeeded' | 'partial' | 'failed'
+  scope: VideoFilterSyncScope
+  limit: number
+  dry_run: boolean
+  am_base_url: string
+  counters: {
+    total: number
+    done: number
+    uploaded: number
+    failed: number
+    skipped?: number
+  }
+  summary?: {
+    estimated_total_bytes?: number
+    estimated_total_gb?: number
+    category_counts?: Record<string, number>
+    orientation_counts?: Record<string, number>
+    export_mode_counts?: Record<string, number>
+    resolution_counts?: Record<string, number>
+  }
+  current: string
+  error: string | null
+  items: VideoFilterSyncItem[]
+  created_at: string | null
+  started_at: string | null
+  finished_at: string | null
 }
 
 export type VideoFilterClipsPage = {

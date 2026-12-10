@@ -14,6 +14,7 @@ from app.middleware import is_local_bypass
 from app.request_context import request_db, request_merchant_id
 from app.services import video_classifier as classifier
 from app.services import video_filter_runner as runner
+from app.services import video_filter_uat_sync as uat_sync
 from app.services import video_filters as store
 from app.services.video_filters import VideoFilterError
 from app.time_utils import utc_iso
@@ -79,6 +80,16 @@ class PickPayload(BaseModel):
 
 class ReviewPayload(BaseModel):
     decision: str
+
+
+class SyncUatPayload(BaseModel):
+    cookie: str = ""
+    scope: str = "curated"
+    limit: int = Field(default=50, ge=0, le=2000)
+    dry_run: bool = False
+    force: bool = False
+    am_base_url: str = ""
+    send_keywords: bool = True
 
 
 def _require_local(request: Request) -> None:
@@ -222,6 +233,10 @@ def clip_out(request: Request, doc: dict[str, Any]) -> dict[str, Any]:
         "token_usage": doc.get("token_usage") or {},
         "export_status": doc.get("export_status") or "none",
         "hd_output_name": doc.get("hd_output_name"),
+        "uat_am_media_library_id": doc.get("uat_am_media_library_id"),
+        "uat_am_media_url": doc.get("uat_am_media_url"),
+        "uat_synced_at": utc_iso(doc.get("uat_synced_at")),
+        "uat_sync_error": doc.get("uat_sync_error"),
         "error": doc.get("error"),
         "thumbnail_url": f"{base}/thumbnail" if doc.get("thumbnail_path") else None,
         "proxy_url": f"{base}/proxy" if doc.get("proxy_path") else None,
@@ -533,6 +548,33 @@ def get_clip_proxy(request: Request, clip_id: str) -> FileResponse:
     scheme = store.get_scheme(db, clip["scheme_id"])
     path = store.proxy_file(clip, request.app.state.settings, scheme)
     return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "private, max-age=300"})
+
+
+@router.post("/schemes/{scheme_id}/sync-uat", status_code=202)
+def start_uat_sync(request: Request, scheme_id: str, payload: SyncUatPayload) -> dict[str, Any]:
+    _require_local(request)
+    db = request_db(request)
+    scheme = store.get_scheme(db, scheme_id)
+    settings = request.app.state.settings
+    sync = uat_sync.start_sync(
+        db,
+        settings,
+        scheme,
+        cookie=payload.cookie,
+        scope=payload.scope,
+        limit=payload.limit,
+        dry_run=payload.dry_run,
+        force=payload.force,
+        am_base_url_override=payload.am_base_url,
+        send_keywords=payload.send_keywords,
+    )
+    return uat_sync.sync_out(sync)
+
+
+@router.get("/syncs/{sync_id}")
+def get_uat_sync(request: Request, sync_id: str) -> dict[str, Any]:
+    _require_local(request)
+    return uat_sync.sync_out(uat_sync.get_sync(request_db(request), sync_id))
 
 
 @router.post("/schemes/{scheme_id}/export-picked")
