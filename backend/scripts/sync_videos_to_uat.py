@@ -60,25 +60,34 @@ def _run_json(command: list[str]) -> Any:
         raise SystemExit(f"找不到命令：{command[0]}，请确认 Orca CLI 已安装并在 PATH 中。") from exc
     if result.returncode != 0:
         raise SystemExit(f"命令失败：{' '.join(command)}\n{(result.stderr or '').strip()}")
+    stdout = (result.stdout or "").strip()
     try:
-        return json.loads(result.stdout)
+        return json.loads(stdout)
     except ValueError as exc:
         raise SystemExit(f"命令输出非合法 JSON：{' '.join(command)}") from exc
 
 
-def cookie_from_orca(base_url: str) -> str:
-    """Reuse the AM session of an open Orca tab on the AM Console host."""
-    payload = _run_json(["orca", "tab", "list", "--json"])
+def _match_tab_pages(payload: Any, host: str) -> list[str]:
     tabs = (payload or {}).get("result", {}).get("tabs") or []
-    host = (urlsplit(base_url).hostname or "").casefold()
     matched_pages: list[str] = []
     for tab in tabs:
         url = str(tab.get("url") or "")
         tab_host = (urlsplit(url).hostname or "").casefold()
         if host and (tab_host == host or host in url.casefold()):
             page_id = str(tab.get("browserPageId") or "").strip()
-            if page_id:
+            if page_id and page_id not in matched_pages:
                 matched_pages.append(page_id)
+    return matched_pages
+
+
+def cookie_from_orca(base_url: str) -> str:
+    """Reuse the AM session of an open Orca tab on the AM Console host."""
+    host = (urlsplit(base_url).hostname or "").casefold()
+    payload = _run_json(["orca", "tab", "list", "--json"])
+    matched_pages = _match_tab_pages(payload, host)
+    if not matched_pages:
+        fallback_payload = _run_json(["orca", "tab", "list", "--worktree", "all", "--json"])
+        matched_pages = _match_tab_pages(fallback_payload, host)
     if not matched_pages:
         raise SystemExit(
             f"没有找到打开 {base_url} 的 Orca 标签页，请先在 Orca 浏览器打开 AM Console 并登录。"

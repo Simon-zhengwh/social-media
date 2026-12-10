@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 from datetime import datetime, timezone
@@ -965,7 +966,7 @@ def run_sync(
         return get_sync(db, sync_id)
 
     keep_dir = files.ensure_local_directory(keep_exported_dir) if keep_exported_dir else None
-    stage_parent = files.ensure_local_directory(store.scheme_directory(settings, scheme) / ".uat_sync_tmp")
+    stage_root = Path(tempfile.mkdtemp(prefix="vmfu_"))
     export_quality = "original"
 
     counters = {"total": len(rows), "done": 0, "uploaded": 0, "failed": 0, "skipped": 0}
@@ -978,133 +979,133 @@ def run_sync(
         "Accept": "application/json",
     }
 
-    with (
-        httpx.Client(
-            base_url=am_base,
-            headers=am_headers,
-            timeout=120.0,
-            follow_redirects=True,
-            transport=transport,
-        ) as am_client,
-        httpx.Client(
-            timeout=BLOB_UPLOAD_TIMEOUT_SECONDS,
-            follow_redirects=True,
-            transport=transport,
-        ) as blob_client,
-    ):
-        for row in rows:
-            clip_id = _clip_id(row)
-            label = str(row.get("display_name") or row.get("original_name") or clip_id)
-            db[SYNC_COLLECTION].update_one({"_id": sync_id}, {"$set": {"current": label}})
-            exported_path: Path | None = None
-            temp_export_ctx: tempfile.TemporaryDirectory[str] | None = None
-            try:
-                source_path = source_root / str(row["source_rel_path"])
-                if not source_path.is_file():
-                    raise SyncError("source_missing", f"来源原片不存在或不可读：{row['source_rel_path']}", 404)
+    try:
+        with (
+            httpx.Client(
+                base_url=am_base,
+                headers=am_headers,
+                timeout=120.0,
+                follow_redirects=True,
+                transport=transport,
+            ) as am_client,
+            httpx.Client(
+                timeout=BLOB_UPLOAD_TIMEOUT_SECONDS,
+                follow_redirects=True,
+                transport=transport,
+            ) as blob_client,
+        ):
+            for row in rows:
+                clip_id = _clip_id(row)
+                label = str(row.get("display_name") or row.get("original_name") or clip_id)
+                db[SYNC_COLLECTION].update_one({"_id": sync_id}, {"$set": {"current": label}})
+                exported_path: Path | None = None
+                try:
+                    source_path = source_root / str(row["source_rel_path"])
+                    if not source_path.is_file():
+                        raise SyncError("source_missing", f"来源原片不存在或不可读：{row['source_rel_path']}", 404)
 
-                file_doc = db[store.FILE_COLLECTION].find_one({"_id": row["file_id"]})
-                tech_info = _resolve_clip_tech_info(row, file_doc)
-                filename = build_am_filename(row)
-                tags = build_am_tags(row)
-                keywords = build_am_keywords(row)
+                    file_doc = db[store.FILE_COLLECTION].find_one({"_id": row["file_id"]})
+                    tech_info = _resolve_clip_tech_info(row, file_doc)
+                    filename = build_am_filename(row)
+                    tags = build_am_tags(row)
+                    keywords = build_am_keywords(row)
 
-                if keep_dir is not None:
-                    out_dir = keep_dir
-                else:
-                    temp_export_ctx = tempfile.TemporaryDirectory(prefix="vmf_exp_", dir=str(stage_parent))
-                    out_dir = Path(temp_export_ctx.name)
+                    short_stem = re.sub(r"[^A-Za-z0-9_-]", "", clip_id)[-8:] or "clip"
+                    temp_filename = f"{short_stem}.mp4"
 
-                exported_path, export_mode, _ = video_probe.export_video_clip(
-                    source_path,
-                    out_dir,
-                    filename,
-                    tech_info,
-                    start_sec=float(row.get("start_sec") or 0.0),
-                    end_sec=float(row.get("end_sec") or row.get("duration_sec") or 0.0),
-                    quality=export_quality,
-                    temp_dir=stage_parent,
-                    max_source_bytes=settings.video_filter_max_source_bytes,
-                    timeout_seconds=settings.video_filter_ffmpeg_timeout_seconds,
-                )
+                    exported_path, export_mode, _ = video_probe.export_video_clip(
+                        source_path,
+                        stage_root,
+                        temp_filename,
+                        tech_info,
+                        start_sec=float(row.get("start_sec") or 0.0),
+                        end_sec=float(row.get("end_sec") or row.get("duration_sec") or 0.0),
+                        quality=export_quality,
+                        temp_dir=stage_root,
+                        max_source_bytes=settings.video_filter_max_source_bytes,
+                        timeout_seconds=settings.video_filter_ffmpeg_timeout_seconds,
+                    )
 
-                media = upload_clip_to_am(
-                    am_client,
-                    blob_client,
-                    merchant_id,
-                    am_base=am_base,
-                    mp4_path=exported_path,
-                    filename=filename,
-                    tags=tags,
-                    keywords=keywords,
-                    send_keywords=send_keywords,
-                )
+                    if keep_dir is not None:
+                        kept_path = keep_dir / filename
+                        shutil.copyfile(files.long_path(exported_path), files.long_path(kept_path))
 
-                media_id = str(media.get("id") or "").strip()
-                media_url = media.get("url")
-                thumb_url = media.get("thumbnail_image_url") or media.get("thumbnail_url")
-                db[store.CLIP_COLLECTION].update_one(
-                    {"_id": clip_id},
-                    {
-                        "$set": {
-                            "uat_am_media_library_id": media_id,
-                            "uat_am_media_url": media_url,
-                            "uat_am_thumbnail_url": thumb_url,
-                            "uat_synced_at": now(),
-                            "uat_sync_error": None,
-                            "uat_sync_tags": tags,
-                            "uat_sync_keywords_count": len(keywords) if send_keywords else 0,
-                            "uat_sync_filename": filename,
-                            "uat_export_mode": export_mode,
-                            "updated_at": now(),
+                    media = upload_clip_to_am(
+                        am_client,
+                        blob_client,
+                        merchant_id,
+                        am_base=am_base,
+                        mp4_path=exported_path,
+                        filename=filename,
+                        tags=tags,
+                        keywords=keywords,
+                        send_keywords=send_keywords,
+                    )
+
+                    media_id = str(media.get("id") or "").strip()
+                    media_url = media.get("url")
+                    thumb_url = media.get("thumbnail_image_url") or media.get("thumbnail_url")
+                    db[store.CLIP_COLLECTION].update_one(
+                        {"_id": clip_id},
+                        {
+                            "$set": {
+                                "uat_am_media_library_id": media_id,
+                                "uat_am_media_url": media_url,
+                                "uat_am_thumbnail_url": thumb_url,
+                                "uat_synced_at": now(),
+                                "uat_sync_error": None,
+                                "uat_sync_tags": tags,
+                                "uat_sync_keywords_count": len(keywords) if send_keywords else 0,
+                                "uat_sync_filename": filename,
+                                "uat_export_mode": export_mode,
+                                "updated_at": now(),
+                            }
+                        },
+                    )
+                    counters["uploaded"] += 1
+                    items.append(
+                        {
+                            "clip_id": clip_id,
+                            "name": label,
+                            "filename": filename,
+                            "asset_name": filename,
+                            "media_id": media_id,
+                            "status": "uploaded",
+                            "export_mode": export_mode,
+                            "tags": tags,
                         }
-                    },
-                )
-                counters["uploaded"] += 1
-                items.append(
-                    {
-                        "clip_id": clip_id,
-                        "name": label,
-                        "filename": filename,
-                        "asset_name": filename,
-                        "media_id": media_id,
-                        "status": "uploaded",
-                        "export_mode": export_mode,
-                        "tags": tags,
-                    }
-                )
-            except Exception as exc:  # noqa: BLE001
-                counters["failed"] += 1
-                db[store.CLIP_COLLECTION].update_one(
-                    {"_id": clip_id},
-                    {"$set": {"uat_sync_error": str(exc)[:500], "updated_at": now()}},
-                )
-                items.append(
-                    {
-                        "clip_id": clip_id,
-                        "name": label,
-                        "status": "failed",
-                        "message": str(exc)[:300],
-                    }
-                )
-                if isinstance(exc, SyncError) and exc.code in FATAL_CODES:
-                    fatal = exc
-            finally:
-                if keep_dir is None:
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    counters["failed"] += 1
+                    db[store.CLIP_COLLECTION].update_one(
+                        {"_id": clip_id},
+                        {"$set": {"uat_sync_error": str(exc)[:500], "updated_at": now()}},
+                    )
+                    items.append(
+                        {
+                            "clip_id": clip_id,
+                            "name": label,
+                            "status": "failed",
+                            "message": str(exc)[:300],
+                        }
+                    )
+                    if isinstance(exc, SyncError) and exc.code in FATAL_CODES:
+                        fatal = exc
+                finally:
                     if exported_path is not None and os.path.exists(files.long_path(exported_path)):
                         try:
                             os.unlink(files.long_path(exported_path))
                         except OSError:
                             pass
-                    if temp_export_ctx is not None:
-                        temp_export_ctx.cleanup()
-                counters["done"] = counters["uploaded"] + counters["failed"] + counters["skipped"]
-                db[SYNC_COLLECTION].update_one(
-                    {"_id": sync_id},
-                    {"$set": {"counters": dict(counters), "items": items[-60:]}},
-                )
-            if fatal is not None:
-                break
+                    counters["done"] = counters["uploaded"] + counters["failed"] + counters["skipped"]
+                    db[SYNC_COLLECTION].update_one(
+                        {"_id": sync_id},
+                        {"$set": {"counters": dict(counters), "items": items[-60:]}},
+                    )
+                if fatal is not None:
+                    break
+    finally:
+        shutil.rmtree(files.long_path(stage_root), ignore_errors=True)
 
     status = (
         "succeeded"

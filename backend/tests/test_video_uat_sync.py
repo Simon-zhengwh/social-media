@@ -930,3 +930,130 @@ def test_cli_orca_auto_reads_am_session_cookie(monkeypatch):
     )
     assert explicit == "manual-token"
     assert commands_seen == []
+
+
+def test_cli_orca_auto_falls_back_to_worktree_all_and_ignores_stderr(monkeypatch):
+    from scripts import sync_videos_to_uat as cli
+
+    commands_seen: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        commands_seen.append(list(cmd))
+        if cmd == ["orca", "tab", "list", "--json"]:
+            payload = {"result": {"tabs": [{"browserPageId": "p1", "url": "https://other.local/"}]}}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="warning: noisy stderr\n")
+        if cmd == ["orca", "tab", "list", "--worktree", "all", "--json"]:
+            payload = {
+                "result": {
+                    "tabs": [
+                        {"browserPageId": "page_am_other_wt", "url": "https://am.connexup-uat.net/media-library"}
+                    ]
+                }
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="debug: stderr noise")
+        if cmd[:3] == ["orca", "cookie", "get"]:
+            assert "page_am_other_wt" in cmd
+            payload = {"result": {"cookies": [{"name": "AMSessionId", "value": "wt-all-session"}]}}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="info: ok")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.delenv("AM_UAT_COOKIE", raising=False)
+
+    cookie = cli._resolve_cookie("", "", orca_auto=True, am_base="https://am.connexup-uat.net")
+    assert cookie == "AMSessionId=wt-all-session"
+    assert commands_seen == [
+        ["orca", "tab", "list", "--json"],
+        ["orca", "tab", "list", "--worktree", "all", "--json"],
+        ["orca", "cookie", "get", "--page", "page_am_other_wt", "--json"],
+    ]
+
+
+def test_sync_uses_short_temp_export_path_under_deep_storage_and_long_dish_name(
+    db, tmp_path: Path, monkeypatch
+):
+    deep_storage = (
+        tmp_path
+        / ("deep_dir_segment_" + "a" * 35)
+        / ("nested_workspace_" + "b" * 35)
+        / ("merchant_output_" + "c" * 35)
+        / ("scheme_archive_" + "d" * 35)
+    )
+    assert len(str(deep_storage)) >= 180
+    deep_settings = Settings(
+        storage_dir=str(deep_storage),
+        am_bypass_local=True,
+        social_media_origin=ORIGIN,
+        core_ai_api_key="test-key",
+        video_filter_uat_am_base_url="https://am.uat.test",
+    )
+    long_dish_name = (
+        "夫妻肺片_OX Tongue & Tripe w. Roasted Chilli Peanut Sauce_"
+        + "川味经典招牌红油拌菜超长中英文双语名称测试_" * 4
+    )
+    assert len(long_dish_name) >= 120
+
+    scheme, clip = _setup_scheme_with_clip(
+        db,
+        deep_settings,
+        tmp_path,
+        clip_id="vclip_maxpath_fb45bf",
+        picked=True,
+        display_name=long_dish_name,
+        make_file=True,
+    )
+
+    observed_export_paths: list[Path] = []
+    observed_temp_dirs: list[Path] = []
+    real_export = video_probe.export_video_clip
+
+    def spy_export(source_path, output_dir, file_name, *args, **kwargs):
+        out_path = Path(output_dir) / file_name
+        observed_export_paths.append(out_path)
+        if kwargs.get("temp_dir") is not None:
+            observed_temp_dirs.append(Path(kwargs["temp_dir"]))
+        return real_export(source_path, output_dir, file_name, *args, **kwargs)
+
+    monkeypatch.setattr(video_probe, "export_video_clip", spy_export)
+
+    init_filenames: list[str] = []
+    complete_filenames: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and url.endswith("/init-upload"):
+            init_filenames.append(json.loads(request.read().decode("utf-8"))["filename"])
+            return httpx.Response(200, json={"upload_reference": "ref_lp", "upload_url": "https://blob.azure.test/lp"})
+        if request.method == "PUT" and "blob.azure.test" in url:
+            request.read()
+            return httpx.Response(201)
+        if request.method == "PUT" and url.endswith("/complete-upload"):
+            complete_filenames.append(json.loads(request.read().decode("utf-8"))["filename"])
+            return httpx.Response(200, json={"media_library": {"id": "am_lp_1", "url": "https://cdn.test/lp.mp4"}})
+        return httpx.Response(404)
+
+    doc = uat_sync.start_sync(
+        db,
+        deep_settings,
+        scheme,
+        cookie="AMSessionId=ok",
+        scope="picked",
+        limit=10,
+        transport=httpx.MockTransport(handler),
+    )
+    finished = _wait(db, doc["_id"])
+    assert finished["status"] == "succeeded", finished
+    assert finished["counters"]["uploaded"] == 1
+
+    assert len(observed_export_paths) == 1
+    assert len(str(observed_export_paths[0])) < 180
+    assert observed_export_paths[0].name == "h_fb45bf.mp4"
+    assert len(observed_temp_dirs) == 1
+    assert len(str(observed_temp_dirs[0])) < 160
+    assert not observed_temp_dirs[0].exists()
+
+    expected_am_name = uat_sync.build_am_filename(clip)
+    assert init_filenames == [expected_am_name]
+    assert complete_filenames == [expected_am_name]
+    assert "夫妻肺片" in expected_am_name
+    assert expected_am_name.endswith("_fb45bf.mp4")
