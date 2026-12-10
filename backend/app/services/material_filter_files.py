@@ -436,8 +436,9 @@ def _default_final_path(path: Path) -> Path:
 def _is_reparse_point(path: Path) -> bool:
     if os.name != "nt":
         return False
+    target = long_path(path) if len(str(path)) >= 240 else path
     try:
-        stat = os.stat(path, follow_symlinks=False)
+        stat = os.stat(target, follow_symlinks=False)
     except OSError:
         return False
     attributes = getattr(stat, "st_file_attributes", 0)
@@ -491,7 +492,8 @@ def validate_local_output_root(
         )
     probe = resolved
     while True:
-        if probe.exists():
+        probe_target = long_path(probe) if os.name == "nt" and len(str(probe)) >= 240 else probe
+        if os.path.exists(probe_target):
             if _is_reparse_point(probe):
                 raise MaterialFilterFileError(
                     "output_reparse_rejected",
@@ -514,7 +516,10 @@ def ensure_local_directory(
 ) -> Path:
     resolved = validate_local_output_root(root, drive_type=drive_type, final_path=final_path)
     try:
-        resolved.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt" and len(str(resolved)) >= 240:
+            os.makedirs(long_path(resolved), exist_ok=True)
+        else:
+            resolved.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise MaterialFilterFileError(
             "output_unwritable", f"无法创建本机输出目录：{exc}", 422

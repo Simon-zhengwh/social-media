@@ -29,6 +29,7 @@ from app.routes import (
     poster_series,
     prompts,
     task_center,
+    video_material_filters,
     whole_image,
 )
 from app.services.core_ai import CoreAIClient
@@ -44,6 +45,7 @@ from app.services import (
 )
 from app.services import material_filter_files, material_filter_uat_sync
 from app.services import material_filters as material_filter_store
+from app.services import video_filters as video_filter_store
 from app.services import media_migration as media_migration_service
 from app.services.am_client import AMClient
 from app.services.core_ai import CoreAIClient
@@ -142,6 +144,21 @@ def _initialize_indexes(db, settings=None) -> None:
         [("merchant_id", 1), ("scheme_id", 1), ("created_at", -1)]
     )
     db.material_filter_syncs.create_index([("status", 1), ("merchant_id", 1)])
+    db.video_filter_folders.create_index([("merchant_id", 1), ("canonical_source_key", 1)], unique=True)
+    db.video_filter_schemes.create_index([("merchant_id", 1), ("folder_id", 1), ("created_at", 1)])
+    db.video_filter_runs.create_index([("merchant_id", 1), ("scheme_id", 1), ("created_at", -1)])
+    db.video_filter_runs.create_index([("merchant_id", 1), ("scheme_id", 1), ("request_id", 1)], unique=True)
+    db.video_filter_runs.create_index([("status", 1), ("merchant_id", 1)])
+    db.video_filter_runs.create_index([("merchant_id", 1), ("folder_id", 1), ("status", 1)])
+    db.video_filter_files.create_index([("merchant_id", 1), ("scheme_id", 1), ("path_key", 1)], unique=True)
+    db.video_filter_files.create_index([("merchant_id", 1), ("folder_id", 1)])
+    db.video_filter_files.create_index([("merchant_id", 1), ("scheme_id", 1), ("source_sha256", 1)])
+    db.video_filter_files.create_index([("merchant_id", 1), ("source_sha256", 1)])
+    db.video_filter_clips.create_index([("merchant_id", 1), ("scheme_id", 1), ("file_id", 1), ("created_at", 1)])
+    db.video_filter_clips.create_index([("merchant_id", 1), ("scheme_id", 1), ("effective_decision", 1), ("created_at", -1)])
+    db.video_filter_clips.create_index([("merchant_id", 1), ("scheme_id", 1), ("manual_pick", 1), ("picked_at", -1)])
+    db.video_filter_clips.create_index([("merchant_id", 1), ("scheme_id", 1), ("group_id", 1)])
+    db.video_filter_clips.create_index([("merchant_id", 1), ("folder_id", 1)])
     db[asset_index_store.RECORD_COLLECTION].create_index([("merchant_id", 1), ("description_status", 1)])
     db[asset_index_store.RECORD_COLLECTION].create_index([("merchant_id", 1), ("created_at", -1)])
     db[asset_index_store.RUN_COLLECTION].create_index([("merchant_id", 1), ("created_at", -1)])
@@ -255,6 +272,15 @@ def _mark_material_filter_runs_interrupted(app: FastAPI) -> None:
         material_filter_uat_sync.mark_interrupted(db)
 
 
+def _mark_video_filter_runs_interrupted(app: FastAPI) -> None:
+    raw = app.state.raw_db
+    merchant_ids = raw.video_filter_runs.distinct(
+        "merchant_id", {"status": {"$in": ["queued", "running"]}}
+    )
+    for merchant_id in sorted(str(value) for value in merchant_ids if value):
+        video_filter_store.mark_scheme_interrupted(ScopedDatabase(raw, merchant_id))
+
+
 def _mark_media_migration_jobs_interrupted(app: FastAPI) -> None:
     """A restarted process cannot finish its uploads; the operator resumes them."""
     interrupted = media_migration_service.mark_interrupted(app.state.raw_db)
@@ -310,6 +336,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         _resume_poster_series(app)
         _resume_agent_tests(app)
         _mark_material_filter_runs_interrupted(app)
+        _mark_video_filter_runs_interrupted(app)
         _mark_media_migration_jobs_interrupted(app)
         _interrupt_asset_index_runs(app)
         app.state.ready = True
@@ -362,6 +389,7 @@ merchant_router.include_router(whole_image.router)
 merchant_router.include_router(poster_series.router)
 merchant_router.include_router(poster_edit.router)
 merchant_router.include_router(material_filters.router)
+merchant_router.include_router(video_material_filters.router)
 merchant_router.include_router(asset_index.router)
 app.include_router(merchant_router)
 app.include_router(platforms.router)
@@ -371,6 +399,14 @@ app.include_router(media_migration.router)
 
 @app.exception_handler(material_filter_store.MaterialFilterError)
 async def material_filter_error_handler(_: Request, exc) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
+@app.exception_handler(video_filter_store.VideoFilterError)
+async def video_filter_error_handler(_: Request, exc) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},

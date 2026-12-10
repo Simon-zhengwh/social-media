@@ -84,6 +84,18 @@ class Settings(BaseSettings):
     material_filter_uat_max_body_mb: float = 9.0
     material_filter_uat_cookie: str = ""
 
+    # Local video material filtering & slicing: decoupled from image filter settings.
+    video_filter_model: str = "gpt-6-luna"
+    video_filter_fallback_model: str = ""
+    video_filter_timeout_seconds: int = 120
+    video_filter_concurrency: int = 2
+    video_filter_max_files_per_run: int = 2000
+    video_filter_max_source_bytes: int = 4_000_000_000
+    video_filter_model_image_max_side: int = 768
+    video_filter_ffmpeg_timeout_seconds: int = 300
+    video_proxy_hw_encoder: str = "auto"
+    video_export_quality: str = "original"
+
     am_base_url: str = "https://am.connexup-uat.net"
     am_timeout_seconds: int = 30
     # /ajax/media-library/upload carries the image as base64 JSON and AM's ingress drops

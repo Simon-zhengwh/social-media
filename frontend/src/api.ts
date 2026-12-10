@@ -42,6 +42,17 @@ import type {
   MaterialGroupMergeRequest,
   MaterialRecognitionRequest,
   MaterialFileAttemptsPage,
+  VideoFilterClipsPage,
+  VideoFilterClip,
+  VideoFilterDefaults,
+  VideoFilterExportResult,
+  VideoFilterFolder,
+  VideoFilterFolderCreateResult,
+  VideoFilterMenuSummary,
+  VideoFilterPitfall,
+  VideoFilterRule,
+  VideoFilterRun,
+  VideoFilterScheme,
 } from './types'
 
 
@@ -283,6 +294,7 @@ export type MerchantFeatures = {
   agent_tests?: boolean
   /** SMB material filtering reads this machine's folders, so it is local-only. */
   material_filters?: boolean
+  video_material_filters?: boolean
   /** UAT → Prod media migration is a local operator tool as well. */
   media_migration?: boolean
   /** True when this backend runs with the local AM bypass. */
@@ -1367,4 +1379,226 @@ export async function listMediaMigrationJobs(
     `/api/media-migration/jobs?${params.toString()}`,
   ))
   return body.jobs ?? []
+}
+
+/* --- Local-only video material filtering & 4D tagging --------------------- */
+
+export async function getVideoFilterDefaults(): Promise<VideoFilterDefaults> {
+  return parseResponse(await apiFetch('/api/video-material-filters/defaults'))
+}
+
+export async function listVideoFilterMenus(): Promise<VideoFilterMenuSummary[]> {
+  const data = await parseResponse<{ items: VideoFilterMenuSummary[] }>(
+    await apiFetch('/api/video-material-filters/menus'),
+  )
+  return data.items ?? []
+}
+
+export async function listVideoFilterFolders(): Promise<VideoFilterFolder[]> {
+  const data = await parseResponse<{ items: VideoFilterFolder[] }>(
+    await apiFetch('/api/video-material-filters/folders'),
+  )
+  return data.items ?? []
+}
+
+export async function addVideoFilterFolder(input: string): Promise<VideoFilterFolderCreateResult> {
+  return parseResponse(await apiFetch('/api/video-material-filters/folders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ input }),
+  }))
+}
+
+export async function renameVideoFilterFolder(folderId: string, displayName: string): Promise<VideoFilterFolder> {
+  return parseResponse(await apiFetch(`/api/video-material-filters/folders/${encodeURIComponent(folderId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ display_name: displayName }),
+  }))
+}
+
+export async function deleteVideoFilterFolder(folderId: string, purgeLocal = false): Promise<{ deleted: string }> {
+  const query = purgeLocal ? '?purge_local=true' : ''
+  return parseResponse(await apiFetch(`/api/video-material-filters/folders/${encodeURIComponent(folderId)}${query}`, {
+    method: 'DELETE',
+  }))
+}
+
+export async function listVideoFilterSchemes(folderId: string): Promise<VideoFilterScheme[]> {
+  const data = await parseResponse<{ items: VideoFilterScheme[] }>(
+    await apiFetch(`/api/video-material-filters/folders/${encodeURIComponent(folderId)}/schemes`),
+  )
+  return data.items ?? []
+}
+
+export async function createVideoFilterScheme(
+  folderId: string,
+  payload: {
+    name: string
+    rules: VideoFilterRule[]
+    pitfalls: Array<Pick<VideoFilterPitfall, 'id' | 'enabled'>>
+    recursive: boolean
+    subpath_filter?: string
+    output_root?: string
+    model?: string
+    menu_version?: string
+  },
+): Promise<VideoFilterScheme> {
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/folders/${encodeURIComponent(folderId)}/schemes`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  ))
+}
+
+export async function getVideoFilterScheme(schemeId: string): Promise<VideoFilterScheme> {
+  return parseResponse(await apiFetch(`/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}`))
+}
+
+export async function cloneVideoFilterScheme(
+  schemeId: string,
+  payload: {
+    name: string
+    rules?: VideoFilterRule[]
+    pitfalls?: Array<Pick<VideoFilterPitfall, 'id' | 'enabled'>>
+    recursive?: boolean
+    subpath_filter?: string
+    model?: string
+  },
+): Promise<VideoFilterScheme> {
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}/clone`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  ))
+}
+
+export async function deleteVideoFilterScheme(schemeId: string, purgeLocal = false): Promise<{ deleted: string }> {
+  const query = purgeLocal ? '?purge_local=true' : ''
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}${query}`,
+    { method: 'DELETE' },
+  ))
+}
+
+export async function startVideoFilterRun(
+  schemeId: string,
+  payload: { request_id: string; limit?: number; subpath_filter?: string },
+): Promise<VideoFilterRun> {
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}/runs`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  ))
+}
+
+export async function getVideoFilterRun(runId: string): Promise<VideoFilterRun> {
+  return parseResponse(await apiFetch(`/api/video-material-filters/runs/${encodeURIComponent(runId)}`))
+}
+
+export async function resumeVideoFilterRun(runId: string): Promise<VideoFilterRun> {
+  return parseResponse(await apiFetch(`/api/video-material-filters/runs/${encodeURIComponent(runId)}/resume`, {
+    method: 'POST',
+  }))
+}
+
+export async function retryVideoFilterFailed(runId: string): Promise<VideoFilterRun> {
+  return parseResponse(await apiFetch(`/api/video-material-filters/runs/${encodeURIComponent(runId)}/retry-failed`, {
+    method: 'POST',
+  }))
+}
+
+export type VideoFilterSort = 'created' | 'quality' | 'source' | 'group'
+
+export async function listVideoFilterClips(
+  schemeId: string,
+  options: {
+    status?: string
+    category?: string
+    orientation?: string
+    role?: string
+    audio_type?: string
+    q?: string
+    sort?: VideoFilterSort
+    skip?: number
+    limit?: number
+  } = {},
+): Promise<VideoFilterClipsPage> {
+  const params = new URLSearchParams({
+    status: options.status ?? 'all',
+    category: options.category ?? '',
+    orientation: options.orientation ?? '',
+    role: options.role ?? '',
+    audio_type: options.audio_type ?? '',
+    q: options.q ?? '',
+    sort: options.sort ?? 'created',
+    skip: String(options.skip ?? 0),
+    limit: String(options.limit ?? 60),
+  })
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}/clips?${params.toString()}`,
+  ))
+}
+
+export async function updateVideoClipMetadata(
+  clipId: string,
+  payload: { display_name?: string; tags_zh?: string[]; audio_type?: string },
+): Promise<VideoFilterClip> {
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/clips/${encodeURIComponent(clipId)}/metadata`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  ))
+}
+
+export async function setVideoClipPick(clipId: string, picked: boolean): Promise<VideoFilterClip> {
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/clips/${encodeURIComponent(clipId)}/pick`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ picked }),
+    },
+  ))
+}
+
+export async function reviewVideoClip(clipId: string, decision: 'pass' | 'fail'): Promise<VideoFilterClip> {
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/clips/${encodeURIComponent(clipId)}/review`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision }),
+    },
+  ))
+}
+
+export async function recheckVideoClip(clipId: string): Promise<{ items: VideoFilterClip[] }> {
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/clips/${encodeURIComponent(clipId)}/recheck`,
+    { method: 'POST' },
+  ))
+}
+
+export async function exportPickedVideoClips(schemeId: string): Promise<VideoFilterExportResult> {
+  return parseResponse(await apiFetch(
+    `/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}/export-picked`,
+    { method: 'POST' },
+  ))
+}
+
+export function videoFilterCsvExportPath(schemeId: string): string {
+  return `/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}/export`
 }

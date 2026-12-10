@@ -951,3 +951,169 @@ export type PosterSeriesHtmlSavePayload = {
   height: number
   content_refs: Array<{ asset_id: string; target: string }>
 }
+
+// ---------- Local video material filtering & 4D tagging ----------
+
+export type VideoFilterFolder = {
+  id: string
+  display_name: string
+  original_input: string
+  source_root: string
+  source_kind: 'smb' | 'local'
+  created_at: string
+}
+
+export type VideoFilterFolderCreateResult = VideoFilterFolder & { created: boolean }
+
+export type VideoFilterRule = {
+  id: string
+  text: string
+  interpretation: string
+}
+
+export type VideoFilterPitfall = {
+  id: string
+  label: string
+  text: string
+  interpretation: string
+  enabled: boolean
+}
+
+export type VideoFilterRunStatus = 'queued' | 'running' | 'succeeded' | 'interrupted' | 'failed'
+
+export type VideoFilterRun = {
+  id: string
+  scheme_id: string
+  status: VideoFilterRunStatus
+  limit: number | null
+  subpath_filter: string
+  current_file: string
+  counters: Record<string, number>
+  error: string | null
+  item_errors: Array<{ path: string; message: string; at: string }>
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+export type VideoFilterScheme = {
+  id: string
+  folder_id: string
+  name: string
+  recursive: boolean
+  subpath_filter: string
+  rules: VideoFilterRule[]
+  pitfalls: VideoFilterPitfall[]
+  output_root: string
+  model: string
+  prompt_version: string
+  menu_version: string | null
+  active_run_id: string | null
+  last_run?: VideoFilterRun | null
+  created_at: string
+}
+
+export type VideoFilterMenuSummary = {
+  menu_version: string
+  label: string
+  item_count: number
+  ambiguity_count: number
+}
+
+export type VideoFilterDefaults = {
+  rules: VideoFilterRule[]
+  pitfalls: VideoFilterPitfall[]
+  model: string
+  fallback_model: string
+  output_root: string
+  categories: string[]
+  orientations: Array<'landscape' | 'portrait' | 'square'>
+  suggested_roles: string[]
+  audio_types: string[]
+}
+
+export type VideoFilterDirtyRange = {
+  start_sec: number
+  end_sec: number
+  rule_id: string
+  verdict: string
+  reason: string
+}
+
+export type VideoFilterClip = {
+  id: string
+  short_id: string
+  scheme_id: string
+  file_id: string
+  source_rel_path: string
+  original_name: string
+  source_sha256: string
+  source_size: number
+  duplicate_source_paths: string[]
+  start_sec: number
+  end_sec: number
+  duration_sec: number
+  removed_dirty_ranges: VideoFilterDirtyRange[]
+  category: string
+  naming_status: 'matched' | 'ambiguous' | 'generated'
+  selected_menu_id: string | null
+  candidate_menu_ids: string[]
+  name_zh: string
+  name_en: string | null
+  display_name: string
+  tags_zh: string[]
+  tags_en: string[]
+  summary: string
+  actions: string[]
+  shot_size: string
+  camera_motion: string
+  camera_angle: string
+  mood_lighting: string[]
+  suggested_roles: string[]
+  quality_score: number
+  audio_type: string
+  orientation: 'landscape' | 'portrait' | 'square'
+  aspect_ratio: string
+  width: number
+  height: number
+  fps: number
+  codec_name: string
+  pix_fmt: string
+  is_hdr: boolean
+  color_transfer: string
+  rotation: number
+  rules: Array<{ id: string; verdict: 'pass' | 'fail' | 'uncertain'; reason: string }>
+  decision: 'pass' | 'fail' | 'uncertain' | 'error'
+  model_decision: string | null
+  human_decision: 'pass' | 'fail' | null
+  effective_decision: 'pass' | 'fail' | 'uncertain' | 'error'
+  manual_pick: boolean
+  picked_at: string | null
+  group_id: string | null
+  group_title: string | null
+  model: string | null
+  token_usage: Record<string, number>
+  export_status: string
+  hd_output_name: string | null
+  error: string | null
+  thumbnail_url: string | null
+  proxy_url: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type VideoFilterClipsPage = {
+  items: VideoFilterClip[]
+  total: number
+  skip: number
+  limit: number
+  counts: Record<string, number>
+}
+
+export type VideoFilterExportResult = {
+  directory: string
+  count: number
+  export_quality?: string
+  catalog_path: string
+  manifest_path: string
+}

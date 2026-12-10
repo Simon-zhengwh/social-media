@@ -2,7 +2,7 @@ import type { ReactElement } from 'react'
 
 import MerchantSwitcher from './MerchantSwitcher'
 
-export type AppView = 'whole' | 'poster-edit' | 'tasks' | 'assets' | 'brands' | 'agent-tests' | 'material-filters' | 'media-migration'
+export type AppView = 'whole' | 'poster-edit' | 'tasks' | 'assets' | 'brands' | 'agent-tests' | 'material-filters' | 'video-material-filters' | 'media-migration'
 
 type Props = {
   view: AppView
@@ -22,6 +22,15 @@ function FilterIcon() {
   return (
     <svg viewBox="0 0 20 20" aria-hidden="true">
       <path d="M3.2 4.6h13.6l-5.3 6v5.2l-3-1.5V10.6z" />
+    </svg>
+  )
+}
+
+function VideoFilterIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="2.6" y="4.2" width="10.8" height="11.6" rx="2" />
+      <path d="M13.4 8.1l4-2.3v8.4l-4-2.3z" />
     </svg>
   )
 }
@@ -108,6 +117,12 @@ const NAV_ITEMS: Array<{
     icon: FilterIcon,
   },
   {
+    key: 'video-material-filters',
+    label: '视频筛选',
+    hint: '视频清洗切片与打标',
+    icon: VideoFilterIcon,
+  },
+  {
     key: 'media-migration',
     label: '素材迁移',
     hint: 'UAT 素材库同步到 Prod',
@@ -144,7 +159,7 @@ export default function Sidebar({
 }: Props) {
   const items = NAV_ITEMS.filter((item) => {
     if (item.key === 'agent-tests') return showAgentTests
-    if (item.key === 'material-filters') return showMaterialFilters
+    if (item.key === 'material-filters' || item.key === 'video-material-filters') return showMaterialFilters
     if (item.key === 'media-migration') return showMediaMigration
     return true
   })

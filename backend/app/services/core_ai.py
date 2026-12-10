@@ -704,13 +704,13 @@ class CoreAIClient:
         result = self._post_json("/images/edits", payload)
         return self._image_bytes(result)
 
-    def chat_json(
+    def chat_json_detail(
         self,
         messages: list[dict[str, Any]],
         *,
         model: str | None = None,
         timeout_seconds: int | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         payload = {
             "model": model or self.settings.core_ai_design_model,
             "messages": messages,
@@ -747,6 +747,17 @@ class CoreAIClient:
             raise CoreAIError("design_invalid_json", "设计模型返回的 JSON 无法解析") from exc
         if not isinstance(parsed, dict):
             raise CoreAIError("design_invalid_json", "设计模型返回内容不是对象")
+        usage = data.get("usage")
+        return parsed, usage if isinstance(usage, dict) else {}
+
+    def chat_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        timeout_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        parsed, _ = self.chat_json_detail(messages, model=model, timeout_seconds=timeout_seconds)
         return parsed
 
     def _references_payload(self, references: list[Path | ImageRef]) -> list[dict[str, str]]:

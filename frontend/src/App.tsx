@@ -7,6 +7,7 @@ import WholeImageStudio from './components/WholeImageStudio'
 import AgentTestPage from './components/AgentTestPage'
 import PosterEditStudio from './components/PosterEditStudio'
 import MaterialFilterPage from './components/MaterialFilterPage'
+import VideoMaterialFilterPage from './components/VideoMaterialFilterPage'
 import MediaMigrationPage from './components/MediaMigrationPage'
 import {
   ApiError,
@@ -36,6 +37,7 @@ import { newPosterDesignUrl } from './posterSession'
 function readView(): AppView {
   const value = new URLSearchParams(window.location.search).get('view')
   if (value === 'material-filters') return 'material-filters'
+  if (value === 'video-material-filters') return 'video-material-filters'
   if (value === 'media-migration') return 'media-migration'
   if (value === 'agent-tests') return 'agent-tests'
   if (value === 'assets') {
@@ -69,8 +71,8 @@ function updateUrl(next: AppView) {
   url.searchParams.delete('candidate')
   url.searchParams.delete('replacement')
   url.searchParams.delete('tab')
-  if (next !== 'material-filters') {
-    // Folder/scheme tabs belong to the filter page only.
+  if (next !== 'material-filters' && next !== 'video-material-filters') {
+    // Folder/scheme tabs belong to the filter pages only.
     url.searchParams.delete('folder')
     url.searchParams.delete('scheme')
   }
@@ -306,6 +308,7 @@ export default function App() {
         if (
           (startupView === 'agent-tests' && value.features?.agent_tests !== true) ||
           (startupView === 'material-filters' && value.features?.material_filters !== true) ||
+          (startupView === 'video-material-filters' && value.features?.material_filters !== true) ||
           (startupView === 'media-migration' && value.features?.media_migration !== true)
         ) {
           // A saved local-only page is not available on this deployment: leave the address bar
@@ -334,7 +337,7 @@ export default function App() {
 
   const handleViewChange = (next: AppView) => {
     if (next === 'agent-tests' && !agentTestsAllowed) return
-    if (next === 'material-filters' && !materialFiltersAllowed) return
+    if ((next === 'material-filters' || next === 'video-material-filters') && !materialFiltersAllowed) return
     if (next === 'media-migration' && !mediaMigrationAllowed) return
     if (next === view && next === 'whole') return
     setView(next)
@@ -451,6 +454,7 @@ export default function App() {
   const visibleView: AppView =
     (view === 'agent-tests' && !agentTestsAllowed) ||
     (view === 'material-filters' && !materialFiltersAllowed) ||
+    (view === 'video-material-filters' && !materialFiltersAllowed) ||
     (view === 'media-migration' && !mediaMigrationAllowed)
       ? 'whole'
       : view
@@ -523,6 +527,8 @@ export default function App() {
         </div>
         {visibleView === 'material-filters' ? (
           <MaterialFilterPage />
+        ) : visibleView === 'video-material-filters' ? (
+          <VideoMaterialFilterPage />
         ) : visibleView === 'media-migration' ? (
           <MediaMigrationPage />
         ) : visibleView === 'poster-edit' ? (
