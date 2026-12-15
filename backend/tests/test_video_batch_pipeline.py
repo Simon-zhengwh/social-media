@@ -561,3 +561,75 @@ def test_import_batches_slices_from_local_source_proxy_and_legacy_fallback(monke
         c_info = video_probe.probe_video(clip_proxy)
         assert c_info.codec_name == "h264"
         assert c_info.pix_fmt == "yuv420p"
+
+
+def test_import_validate_item_windows_merges_continuous_long_shot_and_trims_overlap():
+    from scripts.import_video_results import _validate_item_windows
+
+    rules = [
+        {"id": "empty_seating_scene", "text": "禁空座", "interpretation": ""},
+        {"id": "crab_legs", "text": "禁蟹腿", "interpretation": ""},
+    ]
+    manifest_item = {
+        "file_key": "long_kitchen.mp4",
+        "relative_path": "long_kitchen.mp4",
+        "technical": {
+            "duration_sec": 105.375,
+            "width": 1920,
+            "height": 1080,
+            "codec_name": "h264",
+            "pix_fmt": "yuv420p",
+            "fps": 30.0,
+            "has_audio": True,
+            "audio_codec": "aac",
+        },
+        "audio_stats": {"has_audio": True, "mean_volume_db": -18.0, "max_volume_db": -2.0, "silence_ratio": 0.0},
+        "scene_cuts": [],
+        "windows": [
+            {"window_index": 0, "start_sec": 0.0, "end_sec": 36.0, "prefilter_bad_ranges": [], "scene_cuts": []},
+            {"window_index": 1, "start_sec": 32.0, "end_sec": 68.0, "prefilter_bad_ranges": [], "scene_cuts": []},
+            {"window_index": 2, "start_sec": 64.0, "end_sec": 105.38, "prefilter_bad_ranges": [], "scene_cuts": []},
+        ],
+    }
+    result_item = {
+        "file_key": "long_kitchen.mp4",
+        "relative_path": "long_kitchen.mp4",
+        "windows": [
+            {
+                "window_index": 0,
+                "dirty_ranges": [],
+                "segments": [
+                    {**_valid_segment(0.0, 15.0, category="后厨烹饪", menu_id=None, naming_status="generated"), "name_zh": "现切牛肉前段"},
+                    {**_valid_segment(15.0, 36.0, category="后厨烹饪", menu_id=None, naming_status="generated"), "name_zh": "现切牛肉中前段"},
+                ],
+            },
+            {
+                "window_index": 1,
+                "dirty_ranges": [],
+                "segments": [
+                    {**_valid_segment(32.0, 50.0, category="后厨烹饪", menu_id=None, naming_status="generated"), "name_zh": "现切牛肉中段"},
+                    {**_valid_segment(50.0, 68.0, category="后厨烹饪", menu_id=None, naming_status="generated"), "name_zh": "现切牛肉中后段"},
+                ],
+            },
+            {
+                "window_index": 2,
+                "dirty_ranges": [],
+                "segments": [
+                    {**_valid_segment(64.0, 105.38, category="后厨烹饪", menu_id=None, naming_status="generated"), "name_zh": "现切牛肉尾段"},
+                ],
+            },
+        ],
+    }
+
+    info, _, segments = _validate_item_windows(
+        manifest_item,
+        result_item,
+        rules=rules,
+        menu=None,
+        actual_model="test-model",
+    )
+    assert len(segments) == 1
+    assert segments[0].start_sec == 0.0
+    assert segments[0].end_sec == 105.38
+    assert segments[0].duration_sec == 105.38
+    assert video_probe.is_full_untrimmed_clip(info, start_sec=segments[0].start_sec, end_sec=segments[0].end_sec) is True

@@ -180,6 +180,13 @@ def _validate_item_windows(
                 continue
 
     all_segments: list[classifier.VideoClipSegment] = []
+    all_dirty: list[classifier.DirtyRange] = []
+    scene_cuts_set: set[float] = {float(c) for c in (manifest_item.get("scene_cuts") or [])}
+    for m_win in manifest_windows:
+        for c in (m_win.get("scene_cuts") or []):
+            scene_cuts_set.add(float(c))
+    scene_cuts = sorted(scene_cuts_set)
+
     for m_win in manifest_windows:
         win_idx = int(m_win["window_index"])
         r_win = by_win_idx.get(win_idx)
@@ -195,7 +202,14 @@ def _validate_item_windows(
             menu=menu,
             actual_model=actual_model,
         )
-        classifier.append_non_overlapping_segments(all_segments, win_analysis.segments)
+        all_dirty.extend(win_analysis.dirty_ranges)
+        classifier.append_non_overlapping_segments(
+            all_segments,
+            win_analysis.segments,
+            scene_cuts=scene_cuts,
+            dirty_ranges=all_dirty,
+            duration_sec=info.duration_sec,
+        )
 
     if not all_segments:
         raise classifier.VideoClassificationError("invalid_result", "窗口校验后未产生任何有效切片")

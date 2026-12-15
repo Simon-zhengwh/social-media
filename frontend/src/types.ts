@@ -1174,3 +1174,117 @@ export type VideoFilterExportResult = {
   catalog_path: string
   manifest_path: string
 }
+
+// ---------- 16-dimension video clip library (media_video_clips v1) ----------
+
+export type VideoClipRole =
+  | 'COMPLETE'
+  | 'OPENING'
+  | 'MOVEMENT'
+  | 'RESULT'
+  | 'DETAIL'
+  | 'CONTEXT'
+  | 'DISPLAY'
+  | 'TRANSITION'
+
+export type VideoClipVerticalCrop =
+  | 'NATIVE_VERTICAL'
+  | 'FIXED_CROP'
+  | 'TRACK_CROP'
+  | 'LANDSCAPE_ONLY'
+  | 'PENDING'
+
+export type VideoClipStatus = 'APPROVED' | 'REVIEW_NEEDED' | 'EXCLUDED'
+
+export type VideoClipOrientation = 'portrait' | 'landscape'
+
+export type VideoClipDimensions = {
+  subject: string
+  action: string
+  scene: string
+  framing: string
+  movement: string
+  composition: string
+  mood: string
+  angle: string
+  subject_motion: string
+  lighting: string
+  focus: string
+  occlusion: string
+  stability: string
+  people: string
+  text: string
+  crop: string
+}
+
+export type VideoClip = {
+  _id: string
+  id: string
+  merchant_id: string
+  media_id: string
+  start_sec: number
+  end_sec: number
+  cover_sec: number
+  roles: VideoClipRole[]
+  role?: VideoClipRole
+  summary: string
+  limits: string[]
+  vertical_crop: VideoClipVerticalCrop
+  dimensions: VideoClipDimensions
+  transcript?: string | null
+  search_tokens: string[]
+  group_id: string | null
+  status: VideoClipStatus
+  reason: string | null
+  updated_time: string
+  deleted_time: string | null
+  media_name: string
+  video_duration_sec: number
+  orientation: VideoClipOrientation
+  proxy_video_path: string
+  cover_image_path: string
+  batch_tag: string | null
+  proxy_video_url: string | null
+  cover_image_url: string | null
+}
+
+export type VideoClipCounts = {
+  ALL: number
+  REVIEW_NEEDED: number
+  APPROVED: number
+  EXCLUDED: number
+}
+
+export type VideoClipSearchRequest = {
+  query?: string
+  status?: 'ALL' | VideoClipStatus
+  roles?: VideoClipRole[]
+  role?: VideoClipRole | ''
+  vertical_crop?: VideoClipVerticalCrop | ''
+  batch_tag?: string
+  media_id?: string
+  group_id?: string
+  exclude_group_ids?: string[]
+  has_speech?: boolean
+  skip?: number
+  limit?: number
+}
+
+export type VideoClipSearchResponse = {
+  items: VideoClip[]
+  total: number
+  counts: VideoClipCounts
+}
+
+export type VideoClipReviewPayload = {
+  status?: VideoClipStatus
+  reason?: string | null
+  roles?: VideoClipRole[]
+  role?: VideoClipRole
+  vertical_crop?: VideoClipVerticalCrop
+  summary?: string
+  limits?: string[]
+  dimensions?: Partial<VideoClipDimensions>
+  transcript?: string | null
+  group_id?: string | null
+}

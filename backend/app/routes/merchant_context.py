@@ -47,6 +47,7 @@ def get_merchant_context(merchant_id: str, request: Request) -> dict[str, Any]:
             # SMB material filtering reads this machine's folders, so it is local-only.
             "material_filters": bypass,
             "video_material_filters": bypass,
+            "video_clips": bypass,
             # UAT → Prod media-library migration is a local operator tool as well.
             "media_migration": bypass,
         },

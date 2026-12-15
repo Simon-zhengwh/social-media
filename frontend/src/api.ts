@@ -55,6 +55,10 @@ import type {
   VideoFilterScheme,
   VideoFilterSync,
   VideoFilterSyncScope,
+  VideoClip,
+  VideoClipReviewPayload,
+  VideoClipSearchRequest,
+  VideoClipSearchResponse,
 } from './types'
 
 
@@ -297,6 +301,7 @@ export type MerchantFeatures = {
   /** SMB material filtering reads this machine's folders, so it is local-only. */
   material_filters?: boolean
   video_material_filters?: boolean
+  video_clips?: boolean
   /** UAT → Prod media migration is a local operator tool as well. */
   media_migration?: boolean
   /** True when this backend runs with the local AM bypass. */
@@ -1631,4 +1636,54 @@ export async function getVideoFilterUatSync(syncId: string): Promise<VideoFilter
 
 export function videoFilterCsvExportPath(schemeId: string): string {
   return `/api/video-material-filters/schemes/${encodeURIComponent(schemeId)}/export`
+}
+
+// ---------- 16-dimension video clip library (media_video_clips v1) ----------
+
+function normalizeVideoClip(raw: VideoClip): VideoClip {
+  const fromArray = Array.isArray(raw.roles) ? raw.roles.filter(Boolean) : []
+  const roles =
+    fromArray.length > 0
+      ? Array.from(new Set(fromArray)).slice(0, 2)
+      : raw.role
+        ? [raw.role]
+        : []
+  const trimmedGroupId = typeof raw.group_id === 'string' ? raw.group_id.trim() : ''
+  const trimmedTranscript = typeof raw.transcript === 'string' ? raw.transcript.trim() : ''
+  return {
+    ...raw,
+    roles,
+    group_id: trimmedGroupId || null,
+    transcript: trimmedTranscript || null,
+  }
+}
+
+export async function searchVideoClips(
+  payload: VideoClipSearchRequest = {},
+): Promise<VideoClipSearchResponse> {
+  const res = await parseResponse<VideoClipSearchResponse>(
+    await apiFetch('/api/video-clips/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+  return {
+    ...res,
+    items: Array.isArray(res.items) ? res.items.map(normalizeVideoClip) : [],
+  }
+}
+
+export async function reviewVideoClipItem(
+  clipId: string,
+  payload: VideoClipReviewPayload,
+): Promise<VideoClip> {
+  const res = await parseResponse<VideoClip>(
+    await apiFetch(`/api/video-clips/${encodeURIComponent(clipId)}/review`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+  return normalizeVideoClip(res)
 }

@@ -214,6 +214,7 @@ def _build_scheme_context(
             "未在 active_rules 列出的情况（如未启用的陷阱规则、画质轻微波动、后厨白毛巾/正常灶台油渍等）一律不判 fail 或 uncertain。",
             "每帧左上角黑底黄字 MM:SS.s 为系统附加时间戳标记，拼图顶部为系统标题条，绝不能误判为视频自带字幕或水印。",
             "仅当 category 为「菜品食物」且确认为菜单项时使用 matched；外观/口味相近无法确认时使用 ambiguous 并填 candidate_menu_ids；菜单外/环境/人物使用 generated 且 selected_menu_id=null。",
+            "不设 15 秒切片上限：同一连续干净镜头请整条保留为 1 个 segment（覆盖整个窗口即可），仅在物理切镜、明显主体/场景变化或扣除局部脏段时才拆分，不要人为拆成 10–15 秒碎段。",
         ],
         "menu": _compact_menu(scheme.get("menu")),
         "enums": {

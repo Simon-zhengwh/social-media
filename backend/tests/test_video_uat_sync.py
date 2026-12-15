@@ -231,15 +231,16 @@ def test_metadata_builders_enforce_am_limits():
         "audio_type": "烹饪现场声",
     }
     fname = uat_sync.build_am_filename(clip)
-    assert fname.endswith("_abcdef.mp4")
+    assert fname.endswith("_Sabcdef.mp4")
     assert len(fname) <= 200
-    assert not any(ch in fname for ch in '<>:"/\\|?*')
+    assert not any(ch in fname for ch in '<>:"/\\|?*#%')
 
     tags = uat_sync.build_am_tags(clip)
     assert len(tags) == 5
     assert tags == ["菜品食物", "竖屏", "核心菜品展示", "淋汁", "红烧肉"]
 
     kws_normal = uat_sync.build_am_keywords(clip)
+    assert "sabcdef" in kws_normal
     assert "竖屏" in kws_normal and "portrait" in kws_normal
     assert "红烧肉" in kws_normal and "braised pork belly" in kws_normal
 
@@ -451,7 +452,7 @@ def test_three_step_upload_pipeline_and_no_cookie_on_azure_put(db, settings, tmp
     assert init_json["category"] == "MEDIA_LIBRARY"
     assert init_json["merchant_id"] == "merchant-a"
     assert init_json["media_library_format"] == "MP4"
-    assert init_json["filename"].endswith(f"_{clip['_id'][-6:]}.mp4")
+    assert init_json["filename"].endswith(f"_{uat_sync.source_short_code(clip)}.mp4")
 
     # Azure Blob PUT must NOT carry Cookie header!
     assert "cookie" not in {k.lower() for k in azure_call["headers"]}
@@ -518,7 +519,7 @@ def test_sync_cleans_up_temp_mp4_when_keep_dir_not_set_and_skips_already_synced(
     assert finished["status"] == "succeeded"
     assert finished["counters"]["uploaded"] == 1
     assert len(uploaded_files) == 1
-    assert uploaded_files[0].endswith("_000002.mp4")
+    assert uploaded_files[0].endswith(f"_{uat_sync.source_short_code(clip2)}.mp4")
 
     # Idempotency: clip1 kept its existing id, clip2 got new id, no leftover temp mp4s.
     assert store.get_clip(db, clip1["_id"])["uat_am_media_library_id"] == "already_synced_1"
@@ -573,7 +574,7 @@ def test_dry_run_has_zero_side_effects_and_zero_network_calls(db, settings, tmp_
     assert plan["category_counts"] == {"菜品食物": 1}
     assert plan["orientation_counts"] == {"portrait": 1}
     assert plan["estimated_total_bytes"] == 50_000_000
-    assert plan["items"][0]["filename"].endswith("_123456.mp4")
+    assert plan["items"][0]["filename"].endswith(f"_{uat_sync.source_short_code(clip)}.mp4")
 
     # API-level dry_run works without cookie and leaves clips untouched.
     sync_doc = uat_sync.start_sync(db, settings, scheme, cookie="", scope="curated", limit=50, dry_run=True)
@@ -655,7 +656,7 @@ def test_api_routes_dry_run_poll_and_clip_out(monkeypatch, tmp_path: Path):
     sync_payload = res.json()
     assert sync_payload["status"] == "succeeded"
     assert sync_payload["counters"]["total"] == 1
-    assert sync_payload["items"][0]["filename"].endswith("_987654.mp4")
+    assert sync_payload["items"][0]["filename"].endswith(f"_{uat_sync.source_short_code(clip)}.mp4")
 
     poll = client.get(f"/api/merchants/m1/video-material-filters/syncs/{sync_payload['id']}")
     assert poll.status_code == 200
@@ -1056,4 +1057,152 @@ def test_sync_uses_short_temp_export_path_under_deep_storage_and_long_dish_name(
     assert init_filenames == [expected_am_name]
     assert complete_filenames == [expected_am_name]
     assert "夫妻肺片" in expected_am_name
-    assert expected_am_name.endswith("_fb45bf.mp4")
+    assert expected_am_name.endswith(f"_{uat_sync.source_short_code(clip)}.mp4")
+
+
+def test_plan_a_source_code_multipart_naming_and_timeout_constant():
+    assert uat_sync.BLOB_UPLOAD_TIMEOUT_SECONDS == 1800.0
+
+    # 1. Priority: source_sha256 hex (raw or fast:<hex>) -> file_id tail 6 -> sha1(source_rel_path)[:6]
+    assert uat_sync.source_short_code({"source_sha256": "A3F9C2deadbeef", "file_id": "vfile_999999"}) == "Sa3f9c2"
+    assert uat_sync.source_short_code({"source_sha256": "fast:b1c2d3e4f500", "file_id": "vfile_999999"}) == "Sb1c2d3"
+    assert uat_sync.source_short_code({"source_sha256": "", "file_id": "vfile_001122aabbcc"}) == "Saabbcc"
+    rel_code = uat_sync.source_short_code({"source_sha256": "", "file_id": "", "source_rel_path": "kitchen/beef.mp4"})
+    assert rel_code.startswith("S") and len(rel_code) == 7
+
+    # 2. Single vs multi-part formatting, zero padding at >=10, forbidden char stripping & <=200 limit
+    base_clip = {
+        "_id": "vclip_11111111",
+        "source_sha256": "a3f9c28899aabbcc",
+        "display_name": "葱花/小料#备制?100%特写",
+        "name_zh": "葱花小料备制",
+        "category": "后厨烹饪",
+        "orientation": "landscape",
+    }
+    single = uat_sync.build_am_filename(base_clip)
+    assert single == "葱花小料备制100特写_Sa3f9c2.mp4"
+    assert not any(ch in single for ch in "/#?%")
+
+    part2 = uat_sync.build_am_filename(base_clip, part_index=2, part_total=4)
+    assert part2 == "葱花小料备制100特写_Sa3f9c2_(2of4).mp4"
+
+    part_padded = uat_sync.build_am_filename(base_clip, part_index=1, part_total=12)
+    assert part_padded == "葱花小料备制100特写_Sa3f9c2_(01of12).mp4"
+
+    long_clip = {**base_clip, "display_name": "超长菜名" * 80}
+    long_name = uat_sync.build_am_filename(long_clip, part_index=11, part_total=12)
+    assert len(long_name) <= 200
+    assert long_name.endswith("_Sa3f9c2_(11of12).mp4")
+
+    # 3. Keywords include lowercase source code even under 40-item cap
+    kws = uat_sync.build_am_keywords({**base_clip, "tags_zh": [f"标签{i}" for i in range(50)]})
+    assert "sa3f9c2" in kws
+    assert len(kws) == 40
+
+
+def test_plan_and_run_sync_assign_consistent_source_code_and_part_numbers(db, settings, tmp_path: Path):
+    scheme, first_clip = _setup_scheme_with_clip(
+        db,
+        settings,
+        tmp_path,
+        clip_id="vclip_multi_part2",
+        picked=True,
+        display_name="蒜末入碗",
+        make_file=True,
+    )
+    shared_sha = "e7a41b00112233445566778899aabbcc"
+    shared_file_id = first_clip["file_id"]
+    # Update first_clip to be the middle pass clip (start_sec=0.7)
+    db[store.CLIP_COLLECTION].update_one(
+        {"_id": first_clip["_id"]},
+        {"$set": {"source_sha256": shared_sha, "start_sec": 0.7, "end_sec": 1.2, "duration_sec": 0.5}},
+    )
+    # Add earlier pass clip (start_sec=0.0), later pass clip (start_sec=1.5), and an ignored fail clip (1.2-1.5)
+    base_doc = store.get_clip(db, first_clip["_id"])
+    for cid, dname, s_sec, e_sec, dec, picked in [
+        ("vclip_multi_part1", "葱花小料备制", 0.0, 0.7, "pass", True),
+        ("vclip_multi_dirty", "中间脏段空桌", 1.2, 1.5, "fail", False),
+        ("vclip_multi_part3", "红油浇入小料碗", 1.5, 2.0, "pass", True),
+    ]:
+        doc = {
+            **base_doc,
+            "_id": cid,
+            "short_id": cid[-8:],
+            "display_name": dname,
+            "name_zh": dname,
+            "start_sec": s_sec,
+            "end_sec": e_sec,
+            "duration_sec": e_sec - s_sec,
+            "decision": dec,
+            "model_decision": dec,
+            "effective_decision": dec,
+            "manual_pick": picked,
+        }
+        db[store.CLIP_COLLECTION].insert_one(doc)
+
+    # Also add an unrelated single-clip source video to verify search code isolation.
+    _, other_clip = _setup_scheme_with_clip(
+        db,
+        settings,
+        tmp_path,
+        clip_id="vclip_other_single",
+        picked=True,
+        display_name="后厨猛火爆炒",
+        make_file=True,
+    )
+    db[store.CLIP_COLLECTION].update_one(
+        {"_id": other_clip["_id"]},
+        {"$set": {"source_sha256": "99887766554433221100ffeeddccbbaa"}},
+    )
+
+    # Dry-run plan_sync produces exact Plan A filenames ordered by start_sec, excluding the fail clip.
+    plan = uat_sync.plan_sync(db, settings, scheme, scope="all_passed", limit=20)
+    by_id = {it["clip_id"]: it for it in plan["items"]}
+    assert by_id["vclip_multi_part1"]["filename"] == "葱花小料备制_Se7a41b_(1of3).mp4"
+    assert by_id["vclip_multi_part2"]["filename"] == "蒜末入碗_Se7a41b_(2of3).mp4"
+    assert by_id["vclip_multi_part3"]["filename"] == "红油浇入小料碗_Se7a41b_(3of3).mp4"
+    assert by_id["vclip_other_single"]["filename"] == "后厨猛火爆炒_S998877.mp4"
+
+    # Searching "Se7a41b" as case-insensitive substring matches all 3 same-source parts and 0 unrelated clips.
+    matched_by_search = [it["clip_id"] for it in plan["items"] if "se7a41b" in it["filename"].lower()]
+    assert set(matched_by_search) == {"vclip_multi_part1", "vclip_multi_part2", "vclip_multi_part3"}
+    for cid in matched_by_search:
+        assert "se7a41b" in by_id[cid]["keywords"]
+
+    # Real run_sync uploads the exact same filenames as plan_sync.
+    uploaded_names: list[str] = []
+    uploaded_keywords: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST" and url.endswith("/init-upload"):
+            payload = json.loads(request.read().decode("utf-8"))
+            uploaded_names.append(payload["filename"])
+            return httpx.Response(200, json={"upload_reference": f"ref_{len(uploaded_names)}", "upload_url": f"https://blob.azure.test/v{len(uploaded_names)}"})
+        if request.method == "PUT" and "blob.azure.test" in url:
+            request.read()
+            return httpx.Response(201)
+        if request.method == "PUT" and url.endswith("/complete-upload"):
+            payload = json.loads(request.read().decode("utf-8"))
+            uploaded_keywords.append(payload.get("keywords") or [])
+            return httpx.Response(200, json={"media_library": {"id": f"am_{len(uploaded_keywords)}", "url": "https://cdn.test/v.mp4"}})
+        return httpx.Response(404)
+
+    sync_doc = uat_sync.start_sync(
+        db,
+        settings,
+        scheme,
+        cookie="AMSessionId=ok",
+        scope="all_passed",
+        limit=20,
+        transport=httpx.MockTransport(handler),
+    )
+    finished = _wait(db, sync_doc["_id"])
+    assert finished["status"] == "succeeded"
+    assert set(uploaded_names) == {
+        "葱花小料备制_Se7a41b_(1of3).mp4",
+        "蒜末入碗_Se7a41b_(2of3).mp4",
+        "红油浇入小料碗_Se7a41b_(3of3).mp4",
+        "后厨猛火爆炒_S998877.mp4",
+    }
+    assert sum(1 for kws in uploaded_keywords if "se7a41b" in kws) == 3

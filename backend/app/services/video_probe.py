@@ -546,11 +546,23 @@ def build_video_filter_chain(
     target_size: tuple[int, int],
     use_tonemap: bool = True,
 ) -> str:
-    """Build deterministic FFmpeg -vf chain (ffmpeg auto-rotates input by default)."""
-    parts = build_hdr_tonemap_filters(info) if use_tonemap else []
+    """Build deterministic FFmpeg -vf chain (ffmpeg auto-rotates input by default).
+
+    HDR tonemapping runs at float32 and is extremely slow at 4K, so the scale step
+    goes first: downscaling to the tiny proxy target before the tonemap chain is
+    10x+ faster and visually indistinguishable at proxy resolution. The export path
+    keeps the original order because it works at full resolution with CRF 15.
+    """
     w, h = target_size
-    parts.append(f"scale={w}:{h}")
-    parts.append("setsar=1")
+    parts: list[str] = []
+    scale_first = use_tonemap and info.is_hdr and max(info.width, info.height) > 1920
+    if scale_first:
+        parts.append(f"scale={w}:{h}:flags=bicubic")
+        parts.append("setsar=1")
+    parts.extend(build_hdr_tonemap_filters(info) if use_tonemap else [])
+    if not scale_first:
+        parts.append(f"scale={w}:{h}")
+        parts.append("setsar=1")
     parts.append("format=yuv420p")
     return ",".join(parts)
 

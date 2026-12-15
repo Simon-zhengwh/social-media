@@ -11,6 +11,7 @@ persisted to MongoDB.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -49,8 +50,9 @@ MAX_AM_TAGS = 5
 MAX_AM_KEYWORDS = 40
 MAX_AM_KEYWORD_LEN = 80
 MAX_AM_FILENAME_LEN = 200
-BLOB_UPLOAD_TIMEOUT_SECONDS = 600.0
+BLOB_UPLOAD_TIMEOUT_SECONDS = 1800.0
 _BLOB_CHUNK_BYTES = 1024 * 1024
+_AM_EXTRA_FORBIDDEN_CHARS = re.compile(r"[#/%?]")
 
 CURATED_TARGETS: tuple[tuple[str, float], ...] = (
     ("菜品食物", 0.50),
@@ -349,19 +351,54 @@ def select_curated_clips(clips: list[dict[str, Any]], count: int = 50) -> list[d
     return selected[:target]
 
 
-def build_am_filename(clip: dict[str, Any]) -> str:
-    """Build sanitized ``<display_name>_<clip_id[-6:]>.mp4`` within 200 characters."""
-    cid = _clip_id(clip)
-    suffix6 = cid[-6:] if len(cid) >= 6 else (cid or "000000")
-    tail = f"_{suffix6}.mp4"
-    max_stem = MAX_AM_FILENAME_LEN - len(tail)
+def source_short_code(clip: dict[str, Any]) -> str:
+    """Return a deterministic ``S<src6>`` code shared by all clips from the same source video."""
+    raw_sha = str(clip.get("source_sha256") or "").strip().lower()
+    if raw_sha.startswith("fast:"):
+        raw_sha = raw_sha[5:].strip()
+    if re.fullmatch(r"[0-9a-f]{6,}", raw_sha):
+        return f"S{raw_sha[:6]}"
+
+    file_id = re.sub(r"[^0-9a-z]", "", str(clip.get("file_id") or "").strip().lower())
+    if len(file_id) >= 6:
+        return f"S{file_id[-6:]}"
+
+    rel_path = str(clip.get("source_rel_path") or clip.get("original_name") or "").strip()
+    if rel_path:
+        digest = hashlib.sha1(rel_path.encode("utf-8")).hexdigest()[:6]
+        return f"S{digest}"
+
+    cid = re.sub(r"[^0-9a-z]", "", _clip_id(clip).lower())
+    src6 = cid[-6:] if len(cid) >= 6 else (cid or "000000")
+    return f"S{src6}"
+
+
+def build_am_filename(
+    clip: dict[str, Any],
+    *,
+    part_index: int = 1,
+    part_total: int = 1,
+) -> str:
+    """Build sanitized ``<display_name>_S<src6>[_(<idx>of<total>)].mp4`` within 200 characters."""
+    src_code = source_short_code(clip)
+    total = max(1, int(part_total or 1))
+    idx = max(1, min(total, int(part_index or 1)))
+    if total >= 2:
+        width = len(str(total)) if total >= 10 else 1
+        part_tag = f"_({idx:0{width}d}of{total})"
+    else:
+        part_tag = ""
+    tail = f"_{src_code}{part_tag}.mp4"
+    max_stem = max(1, MAX_AM_FILENAME_LEN - len(tail))
     raw_name = (
         clip.get("display_name")
         or clip.get("name_zh")
         or Path(str(clip.get("original_name") or "")).stem
         or "视频切片"
     )
-    stem = files.sanitize_output_stem(str(raw_name), fallback="视频切片", max_length=max_stem)
+    cleaned_raw = _AM_EXTRA_FORBIDDEN_CHARS.sub("", str(raw_name))
+    stem = files.sanitize_output_stem(cleaned_raw, fallback="视频切片", max_length=max_stem)
+    stem = _AM_EXTRA_FORBIDDEN_CHARS.sub("", stem).strip(" .") or "视频切片"
     return f"{stem}{tail}"
 
 
@@ -423,6 +460,7 @@ def build_am_keywords(clip: dict[str, Any]) -> list[str]:
         orient_terms.append(orient)
 
     raw_terms: list[Any] = [
+        source_short_code(clip),
         clip.get("name_zh"),
         clip.get("name_en"),
         clip.get("category"),
@@ -565,6 +603,52 @@ def _select_clips_for_scope(
     return curated
 
 
+def _resolve_source_part_map(
+    db,
+    scheme_id: str,
+    selected_clips: list[dict[str, Any]],
+) -> dict[str, tuple[int, int]]:
+    """Map each clip_id to ``(part_index, part_total)`` among its source file's pass clips."""
+    file_ids = list({str(c.get("file_id") or "") for c in selected_clips if c.get("file_id")})
+    by_file: dict[str, dict[str, dict[str, Any]]] = {}
+
+    if file_ids:
+        siblings = db[store.CLIP_COLLECTION].find(
+            {
+                "scheme_id": scheme_id,
+                "file_id": {"$in": file_ids},
+                "effective_decision": "pass",
+            }
+        )
+        for sib in siblings:
+            fid = str(sib.get("file_id") or "")
+            if fid:
+                by_file.setdefault(fid, {})[_clip_id(sib)] = sib
+
+    for clip in selected_clips:
+        fid = str(clip.get("file_id") or "")
+        if fid:
+            by_file.setdefault(fid, {}).setdefault(_clip_id(clip), clip)
+
+    part_map: dict[str, tuple[int, int]] = {}
+    for clip_dict in by_file.values():
+        ordered = sorted(
+            clip_dict.values(),
+            key=lambda c: (
+                float(c.get("start_sec") or 0.0),
+                float(c.get("end_sec") or 0.0),
+                _clip_id(c),
+            ),
+        )
+        total = len(ordered)
+        for idx, c in enumerate(ordered, start=1):
+            part_map[_clip_id(c)] = (idx, total)
+
+    for clip in selected_clips:
+        part_map.setdefault(_clip_id(clip), (1, 1))
+    return part_map
+
+
 def plan_sync(
     db,
     settings: Settings,
@@ -583,6 +667,7 @@ def plan_sync(
         limit=limit,
         force=force,
     )
+    part_map = _resolve_source_part_map(db, str(scheme["_id"]), selected)
     file_ids = list({str(c.get("file_id") or "") for c in selected if c.get("file_id")})
     files_by_id: dict[str, dict[str, Any]] = {}
     if file_ids:
@@ -609,7 +694,8 @@ def plan_sync(
         export_mode_counts[export_mode] = export_mode_counts.get(export_mode, 0) + 1
         resolution_counts[res_tier] = resolution_counts.get(res_tier, 0) + 1
 
-        filename = build_am_filename(clip)
+        part_idx, part_total = part_map.get(_clip_id(clip), (1, 1))
+        filename = build_am_filename(clip, part_index=part_idx, part_total=part_total)
         tags = build_am_tags(clip)
         keywords = build_am_keywords(clip) if send_keywords else []
         items.append(
@@ -953,6 +1039,7 @@ def run_sync(
         limit=limit,
         force=force,
     )
+    part_map = _resolve_source_part_map(db, str(scheme["_id"]), rows)
 
     db[SYNC_COLLECTION].update_one(
         {"_id": sync_id},
@@ -1006,7 +1093,8 @@ def run_sync(
 
                     file_doc = db[store.FILE_COLLECTION].find_one({"_id": row["file_id"]})
                     tech_info = _resolve_clip_tech_info(row, file_doc)
-                    filename = build_am_filename(row)
+                    part_idx, part_total = part_map.get(clip_id, (1, 1))
+                    filename = build_am_filename(row, part_index=part_idx, part_total=part_total)
                     tags = build_am_tags(row)
                     keywords = build_am_keywords(row)
 

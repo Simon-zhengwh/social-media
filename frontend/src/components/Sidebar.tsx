@@ -2,7 +2,7 @@ import type { ReactElement } from 'react'
 
 import MerchantSwitcher from './MerchantSwitcher'
 
-export type AppView = 'whole' | 'poster-edit' | 'tasks' | 'assets' | 'brands' | 'agent-tests' | 'material-filters' | 'video-material-filters' | 'media-migration'
+export type AppView = 'whole' | 'poster-edit' | 'tasks' | 'assets' | 'brands' | 'agent-tests' | 'material-filters' | 'video-material-filters' | 'video-clips' | 'media-migration'
 
 type Props = {
   view: AppView
@@ -123,6 +123,12 @@ const NAV_ITEMS: Array<{
     icon: VideoFilterIcon,
   },
   {
+    key: 'video-clips',
+    label: '视频切片 (16维)',
+    hint: '16维切片审核与改判',
+    icon: VideoFilterIcon,
+  },
+  {
     key: 'media-migration',
     label: '素材迁移',
     hint: 'UAT 素材库同步到 Prod',
@@ -159,7 +165,7 @@ export default function Sidebar({
 }: Props) {
   const items = NAV_ITEMS.filter((item) => {
     if (item.key === 'agent-tests') return showAgentTests
-    if (item.key === 'material-filters' || item.key === 'video-material-filters') return showMaterialFilters
+    if (item.key === 'material-filters' || item.key === 'video-material-filters' || item.key === 'video-clips') return showMaterialFilters
     if (item.key === 'media-migration') return showMediaMigration
     return true
   })

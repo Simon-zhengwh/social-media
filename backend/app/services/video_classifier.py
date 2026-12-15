@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from app.services import material_filter_classifier as img_classifier
@@ -18,7 +18,11 @@ logger = logging.getLogger(__name__)
 PROMPT_VERSION = "video-filter-v1"
 DIRTY_BUFFER_SEC = 0.4
 MIN_CLIP_DURATION_SEC = 1.5
+# Legacy constant retained for compatibility; clean continuous shots are no longer hard-split at 15s.
 MAX_CLIP_DURATION_SEC = 15.0
+MERGE_MAX_GAP_SEC = 0.5
+SCENE_CUT_TOLERANCE_SEC = 0.75
+FULL_CLIP_BOUNDARY_SNAP_SEC = 0.15
 MAX_WINDOW_FRAMES = 24
 WINDOW_DURATION_SEC = 36.0
 WINDOW_OVERLAP_SEC = 4.0
@@ -361,7 +365,11 @@ def split_long_interval(
     max_clip_sec: float = MAX_CLIP_DURATION_SEC,
     min_clip_sec: float = MIN_CLIP_DURATION_SEC,
 ) -> list[tuple[float, float]]:
-    """Split a clean continuous interval > ``max_clip_sec`` into balanced B-roll chunks."""
+    """Legacy helper to split an interval > ``max_clip_sec`` into balanced chunks.
+
+    Note: The slicing pipeline no longer hard-splits continuous clean shots at 15s;
+    this function is kept only for backwards compatibility with explicit callers.
+    """
     dur = end_sec - start_sec
     if dur <= max_clip_sec:
         return [(round(start_sec, 2), round(end_sec, 2))] if dur >= min_clip_sec else []
@@ -421,7 +429,7 @@ def build_video_prompt(
 
 任务要求：
 1. **dirty_ranges**：仅列出窗口内违反或疑似违反「本次审核规则」的时间段（start_sec, end_sec, rule_id, verdict: "fail"|"uncertain", reason），rule_id 必须来自上方列出的规则；若无违规段则为空数组 []。
-2. **segments**：将窗口内画面切分为干净可用的单镜头/单主题 B-roll 切片区间（通常 2–15 秒；如果整段都是单一干净镜头，可以整段为一个切片；如果画面全部违规，也要保留一个切片并把对应规则标为 fail/uncertain，供人工在「不通过/待复核」列表查看）。
+2. **segments**：按镜头与场景划分窗口内的切片区间。**不设 15 秒硬上限**：同一镜头/连续干净画面应整条保留为一个完整切片（覆盖整个窗口即可），**仅在物理切镜、明显主体/场景变化或扣除局部违规脏段时才拆分**，严禁把同一连续镜头人为拆成多段 10–15 秒碎片；如果画面全部违规，也要保留一个切片并把对应规则标为 fail/uncertain，供人工在「不通过/待复核」列表查看。
 3. **四维结构化标签**（每个切片必填）：
    - 维度1（内容与菜名）：category 严格为 {json.dumps(list(CATEGORIES), ensure_ascii=False)} 之一；naming_status 为 matched|ambiguous|generated；name_zh（中文名/菜名，不含扩展名）；name_en（仅匹配菜单时填英文，否则 null）；tags_zh（2-6个简洁可见内容/食材中文标签，禁止把“通过/无空桌”等判定写入标签）；tags_en（2-6个对应英文检索标签）；summary（一句话动态画面描述）。
    - 维度2（动态食欲动作）：actions（如 ["冒热气","翻炒起火","泼油淋汁","夹起拉丝","倒茶碰杯","端菜上桌","切配刀工","镜头巡桌","食客品尝"]，静态展示可为 []）。
@@ -667,53 +675,54 @@ def validate_window_payload(
             else:
                 base_clean_rules.append(dict(r))
 
-        for part_s, part_e in clean_parts:
-            for chunk_s, chunk_e in split_long_interval(part_s, part_e):
-                # Check if an uncertain dirty range overlaps this surviving chunk.
-                uncertain_hits = [
-                    d for d in dirty_ranges
-                    if d.verdict == "uncertain" and d.end_sec > chunk_s and d.start_sec < chunk_e
+        for chunk_s, chunk_e in clean_parts:
+            if (chunk_e - chunk_s) < MIN_CLIP_DURATION_SEC:
+                continue
+            # Check if an uncertain dirty range overlaps this surviving clean interval.
+            uncertain_hits = [
+                d for d in dirty_ranges
+                if d.verdict == "uncertain" and d.end_sec > chunk_s and d.start_sec < chunk_e
+            ]
+            chunk_rules = [dict(r) for r in base_clean_rules]
+            if uncertain_hits and chunk_rules:
+                chunk_rules = [
+                    {
+                        "id": r["id"],
+                        "verdict": "uncertain" if (r["verdict"] == "pass" and any(d.rule_id == r["id"] for d in uncertain_hits)) else r["verdict"],
+                        "reason": next((d.reason for d in uncertain_hits if d.rule_id == r["id"]), r["reason"]),
+                    }
+                    for r in chunk_rules
                 ]
-                chunk_rules = [dict(r) for r in base_clean_rules]
-                if uncertain_hits and chunk_rules:
-                    chunk_rules = [
-                        {
-                            "id": r["id"],
-                            "verdict": "uncertain" if (r["verdict"] == "pass" and any(d.rule_id == r["id"] for d in uncertain_hits)) else r["verdict"],
-                            "reason": next((d.reason for d in uncertain_hits if d.rule_id == r["id"]), r["reason"]),
-                        }
-                        for r in chunk_rules
-                    ]
-                chunk_decision = aggregate_verdicts([r["verdict"] for r in chunk_rules]) if chunk_rules else "pass"
-                if chunk_decision == "pass" and naming_status == "ambiguous":
-                    chunk_decision = "uncertain"
-                seg_outputs.append(
-                    VideoClipSegment(
-                        start_sec=chunk_s,
-                        end_sec=chunk_e,
-                        duration_sec=round(chunk_e - chunk_s, 2),
-                        category=category,
-                        naming_status=naming_status,
-                        selected_menu_id=selected_menu_id,
-                        candidate_menu_ids=candidate_menu_ids,
-                        name_zh=name_zh,
-                        name_en=name_en,
-                        tags_zh=tags_zh,
-                        tags_en=tags_en,
-                        summary=summary,
-                        actions=actions,
-                        shot_size=shot_size,
-                        camera_motion=camera_motion,
-                        camera_angle=camera_angle,
-                        mood_lighting=mood_lighting,
-                        suggested_roles=suggested_roles,
-                        quality_score=quality_score,
-                        audio_type=audio_type,
-                        rules=chunk_rules,
-                        decision=chunk_decision,
-                        removed_dirty_ranges=removed_dicts,
-                    )
+            chunk_decision = aggregate_verdicts([r["verdict"] for r in chunk_rules]) if chunk_rules else "pass"
+            if chunk_decision == "pass" and naming_status == "ambiguous":
+                chunk_decision = "uncertain"
+            seg_outputs.append(
+                VideoClipSegment(
+                    start_sec=chunk_s,
+                    end_sec=chunk_e,
+                    duration_sec=round(chunk_e - chunk_s, 2),
+                    category=category,
+                    naming_status=naming_status,
+                    selected_menu_id=selected_menu_id,
+                    candidate_menu_ids=candidate_menu_ids,
+                    name_zh=name_zh,
+                    name_en=name_en,
+                    tags_zh=tags_zh,
+                    tags_en=tags_en,
+                    summary=summary,
+                    actions=actions,
+                    shot_size=shot_size,
+                    camera_motion=camera_motion,
+                    camera_angle=camera_angle,
+                    mood_lighting=mood_lighting,
+                    suggested_roles=suggested_roles,
+                    quality_score=quality_score,
+                    audio_type=audio_type,
+                    rules=chunk_rules,
+                    decision=chunk_decision,
+                    removed_dirty_ranges=removed_dicts,
                 )
+            )
 
         # When rescuing clean sub-clips from a segment the model marked fail, emit reviewable fail record(s) for the dirty spans.
         if base_decision == "fail" and clipped_removed:
@@ -957,18 +966,275 @@ def _refine_dirty_ranges_dense(
     return refined
 
 
+def _merge_str_lists(primary: list[str], secondary: list[str], *, limit: int) -> list[str]:
+    out: list[str] = []
+    for item in (*primary, *secondary):
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _merge_rule_verdicts(
+    primary_rules: list[dict[str, str]],
+    secondary_rules: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    if not primary_rules:
+        return [dict(r) for r in secondary_rules]
+    if not secondary_rules:
+        return [dict(r) for r in primary_rules]
+    sec_by_id = {r["id"]: r for r in secondary_rules}
+    rank = {"pass": 0, "uncertain": 1, "fail": 2}
+    merged: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for r in primary_rules:
+        rid = r["id"]
+        seen.add(rid)
+        other = sec_by_id.get(rid)
+        if other and rank.get(other.get("verdict", "pass"), 0) > rank.get(r.get("verdict", "pass"), 0):
+            merged.append(dict(other))
+        else:
+            merged.append(dict(r))
+    for r in secondary_rules:
+        if r["id"] not in seen:
+            merged.append(dict(r))
+    return merged
+
+
+def _merge_removed_dirty_ranges(
+    a: list[dict[str, Any]],
+    b: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    seen: set[tuple[float, float, str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for item in (*a, *b):
+        key = (
+            round(float(item.get("start_sec", 0.0)), 2),
+            round(float(item.get("end_sec", 0.0)), 2),
+            str(item.get("rule_id") or ""),
+            str(item.get("verdict") or ""),
+        )
+        if key not in seen:
+            seen.add(key)
+            out.append(dict(item))
+    out.sort(key=lambda d: (float(d.get("start_sec", 0.0)), float(d.get("end_sec", 0.0))))
+    return out
+
+
+def _has_scene_cut_at_boundary(
+    prev: VideoClipSegment,
+    seg: VideoClipSegment,
+    scene_cuts: list[float],
+    *,
+    tolerance_sec: float = SCENE_CUT_TOLERANCE_SEC,
+) -> bool:
+    if not scene_cuts:
+        return False
+    if seg.start_sec >= prev.end_sec:
+        lo = prev.end_sec - tolerance_sec
+        hi = seg.start_sec + tolerance_sec
+        return any(lo <= cut <= hi for cut in scene_cuts)
+    lo = seg.start_sec + 0.05
+    hi = prev.end_sec + tolerance_sec
+    return any(lo <= cut <= hi for cut in scene_cuts)
+
+
+def _has_dirty_range_at_boundary(
+    prev: VideoClipSegment,
+    seg: VideoClipSegment,
+    dirty_ranges: list[DirtyRange],
+) -> bool:
+    if not dirty_ranges or prev.decision == "fail":
+        return False
+    join_lo = min(prev.end_sec, seg.start_sec) - (DIRTY_BUFFER_SEC + 0.1)
+    join_hi = max(prev.end_sec, seg.start_sec) + (DIRTY_BUFFER_SEC + 0.1)
+    for d in dirty_ranges:
+        if d.verdict == "fail" or (prev.decision == "pass" and d.verdict == "uncertain"):
+            if d.end_sec > join_lo and d.start_sec < join_hi:
+                return True
+    return False
+
+
+def _can_merge_segments(
+    prev: VideoClipSegment,
+    seg: VideoClipSegment,
+    *,
+    scene_cuts: list[float],
+    dirty_ranges: list[DirtyRange],
+    max_gap_sec: float = MERGE_MAX_GAP_SEC,
+) -> bool:
+    if prev.decision != seg.decision:
+        return False
+    if (seg.start_sec - prev.end_sec) > max_gap_sec:
+        return False
+    if prev.category != seg.category:
+        return False
+    if prev.selected_menu_id != seg.selected_menu_id:
+        return False
+    if prev.naming_status == "ambiguous" or seg.naming_status == "ambiguous":
+        if prev.naming_status != seg.naming_status or set(prev.candidate_menu_ids) != set(seg.candidate_menu_ids):
+            return False
+    if prev.decision == "fail":
+        prev_fail_ids = {r["id"] for r in prev.rules if r.get("verdict") == "fail"}
+        seg_fail_ids = {r["id"] for r in seg.rules if r.get("verdict") == "fail"}
+        if prev_fail_ids != seg_fail_ids:
+            return False
+    elif prev.decision == "uncertain":
+        prev_unc_ids = {r["id"] for r in prev.rules if r.get("verdict") == "uncertain"}
+        seg_unc_ids = {r["id"] for r in seg.rules if r.get("verdict") == "uncertain"}
+        if prev_unc_ids != seg_unc_ids:
+            return False
+    if _has_dirty_range_at_boundary(prev, seg, dirty_ranges):
+        return False
+    if _has_scene_cut_at_boundary(prev, seg, scene_cuts):
+        return False
+    return True
+
+
+def _merge_two_segments(prev: VideoClipSegment, seg: VideoClipSegment) -> VideoClipSegment:
+    primary, secondary = (
+        (prev, seg)
+        if (prev.quality_score, prev.duration_sec) >= (seg.quality_score, seg.duration_sec)
+        else (seg, prev)
+    )
+    start_sec = round(min(prev.start_sec, seg.start_sec), 2)
+    end_sec = round(max(prev.end_sec, seg.end_sec), 2)
+    return VideoClipSegment(
+        start_sec=start_sec,
+        end_sec=end_sec,
+        duration_sec=round(end_sec - start_sec, 2),
+        category=primary.category,
+        naming_status=primary.naming_status,
+        selected_menu_id=primary.selected_menu_id,
+        candidate_menu_ids=_merge_str_lists(primary.candidate_menu_ids, secondary.candidate_menu_ids, limit=3),
+        name_zh=primary.name_zh,
+        name_en=primary.name_en,
+        tags_zh=_merge_str_lists(primary.tags_zh, secondary.tags_zh, limit=8),
+        tags_en=_merge_str_lists(primary.tags_en, secondary.tags_en, limit=8),
+        summary=primary.summary,
+        actions=_merge_str_lists(primary.actions, secondary.actions, limit=6),
+        shot_size=primary.shot_size,
+        camera_motion=primary.camera_motion,
+        camera_angle=primary.camera_angle,
+        mood_lighting=_merge_str_lists(primary.mood_lighting, secondary.mood_lighting, limit=4) or primary.mood_lighting,
+        suggested_roles=_merge_str_lists(primary.suggested_roles, secondary.suggested_roles, limit=3) or primary.suggested_roles,
+        quality_score=max(prev.quality_score, seg.quality_score),
+        audio_type=primary.audio_type,
+        rules=_merge_rule_verdicts(primary.rules, secondary.rules),
+        decision=prev.decision,
+        removed_dirty_ranges=_merge_removed_dirty_ranges(prev.removed_dirty_ranges, seg.removed_dirty_ranges),
+    )
+
+
+def _snap_full_clip_boundaries(
+    segments: list[VideoClipSegment],
+    *,
+    duration_sec: float | None,
+    dirty_ranges: list[DirtyRange] | None = None,
+) -> list[VideoClipSegment]:
+    """Snap near-edge boundaries to [0.0, round(duration_sec, 2)] when untrimmed."""
+    if not segments or not duration_sec or duration_sec <= 0:
+        return segments
+    dur_val = float(duration_sec)
+    dur_rounded = round(dur_val, 2)
+    fail_dirties = [d for d in (dirty_ranges or []) if d.verdict == "fail"]
+    has_head_dirty = any(d.start_sec <= 0.5 for d in fail_dirties)
+    has_tail_dirty = any(d.end_sec >= dur_val - 0.5 for d in fail_dirties)
+
+    result = list(segments)
+    first = result[0]
+    if not has_head_dirty and 0.0 < first.start_sec <= 0.1:
+        new_dur = round(first.end_sec, 2)
+        if new_dur > 0:
+            result[0] = replace(first, start_sec=0.0, duration_sec=new_dur)
+
+    last = result[-1]
+    if (
+        not has_tail_dirty
+        and (dur_val - FULL_CLIP_BOUNDARY_SNAP_SEC) <= last.end_sec <= (dur_val + FULL_CLIP_BOUNDARY_SNAP_SEC)
+        and last.end_sec != dur_rounded
+        and dur_rounded > last.start_sec
+    ):
+        result[-1] = replace(
+            last,
+            end_sec=dur_rounded,
+            duration_sec=round(dur_rounded - last.start_sec, 2),
+        )
+    return result
+
+
 def append_non_overlapping_segments(
     existing: list[VideoClipSegment],
     incoming: list[VideoClipSegment],
+    *,
+    scene_cuts: list[float] | None = None,
+    dirty_ranges: list[DirtyRange] | None = None,
+    duration_sec: float | None = None,
 ) -> list[VideoClipSegment]:
-    """Append window segments while deduplicating sliding-window overlap duplicates."""
-    for seg in incoming:
-        overlaps_prev = any(
-            min(seg.end_sec, prev.end_sec) - max(seg.start_sec, prev.start_sec) > max(1.0, seg.duration_sec * 0.5)
-            for prev in existing
-        )
-        if not overlaps_prev:
-            existing.append(seg)
+    """Combine segments across windows with overlap trimming and continuous single-shot merging.
+
+    Guarantees strictly non-overlapping output sorted by ``(start_sec, end_sec)``:
+    - Adjacent/overlapping segments of the same continuous shot (same decision, category,
+      and menu_id; no intervening dirty range; no nearby physical scene cut) are merged
+      into one continuous clip regardless of per-window ``name_zh``/tag variations.
+    - Non-mergeable overlapping segments have their leading overlap trimmed so no footage
+      is ever duplicated across sliding-window boundaries.
+    """
+    cuts = sorted(float(c) for c in (scene_cuts or []))
+    dirties = list(dirty_ranges or [])
+    combined = sorted([*existing, *incoming], key=lambda s: (s.start_sec, s.end_sec))
+
+    merged: list[VideoClipSegment] = []
+    for seg in combined:
+        if not merged:
+            merged.append(seg)
+            continue
+
+        prev = merged[-1]
+        # Fully covered by previous segment (typical sliding-window overlap duplicate).
+        if seg.end_sec <= prev.end_sec + 0.05:
+            if (
+                prev.decision == seg.decision
+                and prev.category == seg.category
+                and prev.selected_menu_id == seg.selected_menu_id
+                and (
+                    prev.naming_status != "ambiguous"
+                    or (
+                        seg.naming_status == "ambiguous"
+                        and set(prev.candidate_menu_ids) == set(seg.candidate_menu_ids)
+                    )
+                )
+            ):
+                merged[-1] = _merge_two_segments(prev, seg)
+            continue
+
+        if _can_merge_segments(prev, seg, scene_cuts=cuts, dirty_ranges=dirties):
+            merged[-1] = _merge_two_segments(prev, seg)
+            continue
+
+        # Not mergeable: trim any overlapping lead from incoming segment so outputs never overlap.
+        if seg.start_sec < prev.end_sec:
+            trimmed_start = round(prev.end_sec, 2)
+            trimmed_end = round(seg.end_sec, 2)
+            trimmed_dur = round(trimmed_end - trimmed_start, 2)
+            min_dur = MIN_CLIP_DURATION_SEC if seg.decision == "pass" else 0.4
+            if trimmed_dur >= min_dur:
+                merged.append(
+                    replace(
+                        seg,
+                        start_sec=trimmed_start,
+                        end_sec=trimmed_end,
+                        duration_sec=trimmed_dur,
+                    )
+                )
+            continue
+
+        merged.append(seg)
+
+    merged = _snap_full_clip_boundaries(merged, duration_sec=duration_sec, dirty_ranges=dirties)
+    existing[:] = merged
     return existing
 
 
@@ -1075,7 +1341,13 @@ def analyze_video(
                 )
 
         all_dirty.extend(win_result.dirty_ranges)
-        append_non_overlapping_segments(all_segments, win_result.segments)
+        append_non_overlapping_segments(
+            all_segments,
+            win_result.segments,
+            scene_cuts=prefilter.scene_cuts,
+            dirty_ranges=all_dirty,
+            duration_sec=info.duration_sec,
+        )
         for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
             val = win_result.token_usage.get(k)
             if isinstance(val, (int, float)):

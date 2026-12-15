@@ -29,6 +29,7 @@ from app.routes import (
     poster_series,
     prompts,
     task_center,
+    video_clips,
     video_material_filters,
     whole_image,
 )
@@ -45,6 +46,7 @@ from app.services import (
 )
 from app.services import material_filter_files, material_filter_uat_sync
 from app.services import material_filters as material_filter_store
+from app.services import video_clips as video_clip_store
 from app.services import video_filter_uat_sync
 from app.services import video_filters as video_filter_store
 from app.services import media_migration as media_migration_service
@@ -163,6 +165,7 @@ def _initialize_indexes(db, settings=None) -> None:
     db.video_filter_clips.create_index([("merchant_id", 1), ("folder_id", 1)])
     db.video_filter_syncs.create_index([("merchant_id", 1), ("scheme_id", 1), ("created_at", -1)])
     db.video_filter_syncs.create_index([("status", 1), ("merchant_id", 1)])
+    video_clip_store.ensure_indexes(db)
     db[asset_index_store.RECORD_COLLECTION].create_index([("merchant_id", 1), ("description_status", 1)])
     db[asset_index_store.RECORD_COLLECTION].create_index([("merchant_id", 1), ("created_at", -1)])
     db[asset_index_store.RUN_COLLECTION].create_index([("merchant_id", 1), ("created_at", -1)])
@@ -398,6 +401,7 @@ merchant_router.include_router(poster_series.router)
 merchant_router.include_router(poster_edit.router)
 merchant_router.include_router(material_filters.router)
 merchant_router.include_router(video_material_filters.router)
+merchant_router.include_router(video_clips.router)
 merchant_router.include_router(asset_index.router)
 app.include_router(merchant_router)
 app.include_router(platforms.router)
@@ -415,6 +419,14 @@ async def material_filter_error_handler(_: Request, exc) -> JSONResponse:
 
 @app.exception_handler(video_filter_store.VideoFilterError)
 async def video_filter_error_handler(_: Request, exc) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
+@app.exception_handler(video_clip_store.VideoClipError)
+async def video_clip_error_handler(_: Request, exc) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},
