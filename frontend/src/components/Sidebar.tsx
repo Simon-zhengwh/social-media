@@ -109,8 +109,8 @@ const NAV_ITEMS: Array<{
   },
   {
     key: 'media-migration',
-    label: '素材迁移',
-    hint: 'UAT 素材库同步到 Prod',
+    label: 'UAT → Prod 同步',
+    hint: '图片 / 视频 / 模板 / Brand Style',
     icon: MigrationIcon,
   },
   {

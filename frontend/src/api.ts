@@ -1231,39 +1231,153 @@ export function posterSeriesGroupDownloadPath(groupId: string): string {
   return merchantPath(`/api/whole-image/series-groups/${encodeURIComponent(groupId)}/download`)
 }
 
-/* --- Local-only UAT → Prod AM media migration ---------------------------- */
+/* --- Local-only UAT → Prod 4-module asset synchronization --------------- */
+
+export type SyncModuleKey = 'images' | 'videos' | 'templates' | 'brand_style'
 
 export type MediaMigrationDefaults = {
   uat_base_url: string
   prod_base_url: string
+  am_upload_max_body_bytes?: number
+  asset_sync_min_free_gb?: number
+  asset_sync_video_block_mb?: number
+  asset_sync_log_dir?: string
+  default_allow_transcode_unsupported?: boolean
+}
+
+export type ImageModuleConfig = {
+  enabled: boolean
+  limit: number
+  preserve_original: boolean
+  allow_compress_oversize: boolean
+  allow_transcode_unsupported: boolean
+  skip_same_name: boolean
+  sync_metadata_changes: boolean
+  max_body_bytes?: number
+}
+
+export type VideoModuleConfig = {
+  enabled: boolean
+  limit: number
+  prefer_cloud_copy: boolean
+  sync_clips: boolean
+  refresh_changed_clips: boolean
+}
+
+export type TemplateModuleConfig = {
+  enabled: boolean
+  limit: number
+  prefer_cloud_copy: boolean
+  skip_same_name_size: boolean
+}
+
+export type BrandStyleModuleConfig = {
+  enabled: boolean
+  sync_settings: boolean
+  sync_styles: boolean
+  overwrite_poster_settings: boolean
+  skip_same_style_name: boolean
+}
+
+export type SyncModulesConfig = {
+  images: ImageModuleConfig
+  videos: VideoModuleConfig
+  templates: TemplateModuleConfig
+  brand_style: BrandStyleModuleConfig
 }
 
 export type MediaMigrationPayload = {
   uat_base_url: string
   uat_merchant_id: string
+  uat_merchant_name?: string
   /** Session cookie; travels with the request only and is never stored. */
   uat_cookie: string
   prod_base_url: string
   prod_merchant_id: string
+  prod_merchant_name?: string
   prod_cookie: string
   skip_same_name?: boolean
   force?: boolean
+  reupload_deleted?: boolean
+  prefer_cloud_copy?: boolean
+  trigger_mode?: 'single_module' | 'multi_module' | 'retry_failed'
   limit?: number
+  modules?: SyncModulesConfig
+}
+
+export type MigrationMerchantOption = {
+  merchant_id: string
+  name: string
+}
+
+export type SideAuthInfo = {
+  ok: boolean
+  base_url: string
+  user: {
+    id: string
+    email: string
+    user_name: string
+    first_name: string
+    last_name: string
+    roles: Array<{ id: string; name: string }>
+  }
+  merchants: MigrationMerchantOption[]
+  total_merchants: number
+}
+
+export type VerifyAuthResponse = {
+  uat?: SideAuthInfo
+  prod?: SideAuthInfo
+}
+
+export type OrcaCookieResponse = {
+  found: boolean
+  cookie: string
+  cookie_preview: string
+  message: string
+}
+
+export type TemplateTaggingStatusResponse = {
+  total: number
+  tagged: number
+  untagged: number
 }
 
 export type MediaMigrationItemStatus =
   | 'planned'
+  | 'planned_update'
+  | 'planned_clips_refresh'
+  | 'planned_resume_clips'
+  | 'needs_metadata_update'
   | 'skipped_ledger'
+  | 'skipped_target_deleted'
   | 'skipped_same_name'
+  | 'skipped_duplicate_hash'
+  | 'skipped_overwrite_guard'
   | 'uploaded'
+  | 'updated'
+  | 'metadata_updated'
+  | 'clips_refreshed'
   | 'failed'
 
 export type MediaMigrationItem = {
+  module?: SyncModuleKey
+  kind?: string
   source_id: string
+  source_key?: string
   name: string
-  format: string
-  tags: string[]
-  thumbnail_url: string | null
+  format?: string
+  tags?: string[]
+  clips_count?: number
+  clips_synced?: number
+  has_preview?: boolean
+  width?: number
+  height?: number
+  platform?: string
+  placement?: string
+  is_default?: boolean
+  transfer_mode?: string
+  thumbnail_url?: string | null
   status: MediaMigrationItemStatus
   prod_media_id: string | null
   reason?: string
@@ -1273,21 +1387,79 @@ export type MediaMigrationItem = {
 export type MediaMigrationCounters = {
   uat_total: number
   prod_total: number
+  uat_clips_total?: number
+  prod_tagged?: number
+  reused_assets?: number
+  upload_needed_assets?: number
   planned: number
+  pending_refresh: number
   skipped_ledger: number
+  skipped_target_deleted: number
   skipped_same_name: number
+  skipped_duplicate_hash: number
+  skipped_overwrite_guard: number
   uploaded: number
+  updated: number
+  metadata_updated: number
+  clips_refreshed: number
+  clips_synced?: number
+  cloud_copy_count?: number
+  local_stream_count?: number
   compressed: number
   failed: number
   done: number
 }
 
+export type BrandSettingsSnapshot = {
+  logo_count: number
+  logo_file_ids: string[]
+  brand_colors: string[]
+  brand_fonts: Record<string, unknown> | null
+  logo_position: string | null
+  logo_size_percent: number | null
+  default_logo_url: string | null
+}
+
+export type BrandSettingsDiff = {
+  prod_has_existing_config: boolean
+  prod: BrandSettingsSnapshot
+  uat: BrandSettingsSnapshot
+  reused_assets: number
+  upload_needed_assets: number
+}
+
+export type ModulePreviewData = {
+  module: SyncModuleKey
+  counters: Partial<MediaMigrationCounters>
+  warnings: string[]
+  items: MediaMigrationItem[]
+  settings_diff?: BrandSettingsDiff
+  clip_status_counts?: Record<string, number>
+}
+
+export type MerchantCheckInfo = {
+  uat_merchant_id: string
+  uat_merchant_name: string
+  uat_access_verified: boolean
+  prod_merchant_id: string
+  prod_merchant_name: string
+  prod_access_verified: boolean
+  name_mismatch: boolean
+}
+
 export type MediaMigrationPreview = {
+  schema_version?: number
+  merchant_check?: MerchantCheckInfo
   uat_total: number
   prod_total: number
   planned: number
+  pending_refresh?: number
   skipped_ledger: number
+  skipped_target_deleted?: number
   skipped_same_name: number
+  summary?: Partial<MediaMigrationCounters>
+  modules?: Partial<Record<SyncModuleKey, ModulePreviewData>>
+  brand_settings_diff?: BrandSettingsDiff | null
   items: MediaMigrationItem[]
 }
 
@@ -1299,62 +1471,221 @@ export type MediaMigrationJobStatus =
   | 'failed'
   | 'cancelled'
 
+export type ModuleRuntimeState = {
+  status: string
+  counters: Partial<MediaMigrationCounters>
+  started_at: string | null
+  finished_at: string | null
+  error: string | null
+}
+
+export type MediaMigrationLogEntry = {
+  job_id: string
+  seq: number
+  ts: string | null
+  level: 'info' | 'warn' | 'error'
+  module: SyncModuleKey | 'system'
+  action: string
+  source_id: string
+  name: string
+  status: 'ok' | 'skipped' | 'failed' | 'progress'
+  duration_ms: number | null
+  detail: string
+  prod_id: string
+}
+
 export type MediaMigrationJob = {
   job_id: string
+  schema_version?: number
   status: MediaMigrationJobStatus
   uat_base_url: string
   uat_merchant_id: string
+  uat_merchant_name?: string
   prod_base_url: string
   prod_merchant_id: string
+  prod_merchant_name?: string
   skip_same_name: boolean
   force: boolean
+  reupload_deleted?: boolean
+  prefer_cloud_copy?: boolean
+  trigger_mode?: string
+  log_file?: string
   limit?: number
+  modules?: Partial<SyncModulesConfig>
+  module_states?: Partial<Record<SyncModuleKey, ModuleRuntimeState>>
   counters: Partial<MediaMigrationCounters>
   current: string
+  current_module?: string
+  current_step?: string
+  current_progress_pct?: number
+  last_log_seq?: number
   error: string | null
   items: MediaMigrationItem[]
+  logs?: MediaMigrationLogEntry[]
   created_at: string | null
   started_at: string | null
   finished_at: string | null
 }
 
-export type MediaMigrationJobSummary = Omit<MediaMigrationJob, 'items' | 'current'>
+export type MediaMigrationJobSummary = Omit<MediaMigrationJob, 'items' | 'current' | 'logs'>
 
 export async function getMediaMigrationDefaults(): Promise<MediaMigrationDefaults> {
   return parseResponse(await apiFetch('/api/media-migration/defaults'))
 }
 
+export async function verifyMediaMigrationAuth(payload: {
+  side?: 'both' | 'uat' | 'prod'
+  uat_base_url?: string
+  uat_cookie?: string
+  prod_base_url?: string
+  prod_cookie?: string
+  keyword?: string
+}): Promise<VerifyAuthResponse> {
+  return parseResponse(
+    await apiFetch('/api/media-migration/verify-auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+}
+
+export async function readOrcaCookie(baseUrl: string): Promise<OrcaCookieResponse> {
+  return parseResponse(
+    await apiFetch('/api/media-migration/orca-cookie', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ base_url: baseUrl }),
+    }),
+  )
+}
+
+export async function getTemplateTaggingStatus(payload: {
+  prod_base_url: string
+  prod_merchant_id: string
+  prod_cookie: string
+}): Promise<TemplateTaggingStatusResponse> {
+  return parseResponse(
+    await apiFetch('/api/media-migration/template-tagging-status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+}
+
 export async function previewMediaMigration(
   payload: MediaMigrationPayload,
 ): Promise<MediaMigrationPreview> {
-  return parseResponse(await apiFetch('/api/media-migration/preview', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  }))
+  return parseResponse(
+    await apiFetch('/api/media-migration/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
 }
 
 export async function startMediaMigrationJob(
   payload: MediaMigrationPayload,
 ): Promise<MediaMigrationJob> {
-  return parseResponse(await apiFetch('/api/media-migration/jobs', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  }))
+  return parseResponse(
+    await apiFetch('/api/media-migration/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
 }
 
-export async function getMediaMigrationJob(jobId: string): Promise<MediaMigrationJob> {
-  return parseResponse(await apiFetch(
-    `/api/media-migration/jobs/${encodeURIComponent(jobId)}`,
-  ))
+export async function getMediaMigrationJob(
+  jobId: string,
+  options: { afterSeq?: number; includeItems?: boolean } = {},
+): Promise<MediaMigrationJob> {
+  const params = new URLSearchParams()
+  if (typeof options.afterSeq === 'number') params.set('after_seq', String(options.afterSeq))
+  if (typeof options.includeItems === 'boolean') {
+    params.set('include_items', String(options.includeItems))
+  }
+  const qs = params.toString()
+  return parseResponse(
+    await apiFetch(
+      `/api/media-migration/jobs/${encodeURIComponent(jobId)}${qs ? `?${qs}` : ''}`,
+    ),
+  )
+}
+
+export async function getMediaMigrationJobItems(
+  jobId: string,
+  options: { module?: string; status?: string; skip?: number; limit?: number } = {},
+): Promise<{ job_id: string; total: number; skip: number; limit: number; items: MediaMigrationItem[] }> {
+  const params = new URLSearchParams()
+  if (options.module) params.set('module', options.module)
+  if (options.status) params.set('status', options.status)
+  if (typeof options.skip === 'number') params.set('skip', String(options.skip))
+  if (typeof options.limit === 'number') params.set('limit', String(options.limit))
+  const qs = params.toString()
+  return parseResponse(
+    await apiFetch(
+      `/api/media-migration/jobs/${encodeURIComponent(jobId)}/items${qs ? `?${qs}` : ''}`,
+    ),
+  )
+}
+
+export async function getMediaMigrationJobLogs(
+  jobId: string,
+  options: { afterSeq?: number; module?: string; level?: string; status?: string; limit?: number } = {},
+): Promise<{ job_id: string; after_seq: number; last_seq: number; logs: MediaMigrationLogEntry[] }> {
+  const params = new URLSearchParams()
+  if (typeof options.afterSeq === 'number') params.set('after_seq', String(options.afterSeq))
+  if (options.module) params.set('module', options.module)
+  if (options.level) params.set('level', options.level)
+  if (options.status) params.set('status', options.status)
+  if (typeof options.limit === 'number') params.set('limit', String(options.limit))
+  const qs = params.toString()
+  return parseResponse(
+    await apiFetch(
+      `/api/media-migration/jobs/${encodeURIComponent(jobId)}/logs${qs ? `?${qs}` : ''}`,
+    ),
+  )
 }
 
 export async function cancelMediaMigrationJob(jobId: string): Promise<MediaMigrationJob> {
-  return parseResponse(await apiFetch(
-    `/api/media-migration/jobs/${encodeURIComponent(jobId)}/cancel`,
-    { method: 'POST' },
-  ))
+  return parseResponse(
+    await apiFetch(`/api/media-migration/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+    }),
+  )
+}
+
+export async function retryFailedMediaMigrationJob(
+  jobId: string,
+  payload: {
+    uat_cookie: string
+    prod_cookie: string
+    uat_base_url?: string
+    uat_merchant_id?: string
+    uat_merchant_name?: string
+    prod_base_url?: string
+    prod_merchant_id?: string
+    prod_merchant_name?: string
+  },
+): Promise<MediaMigrationJob> {
+  return parseResponse(
+    await apiFetch(`/api/media-migration/jobs/${encodeURIComponent(jobId)}/retry-failed`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+}
+
+export function mediaMigrationEventsUrl(jobId: string, afterSeq = 0): string {
+  return `/api/media-migration/jobs/${encodeURIComponent(jobId)}/events?after_seq=${Math.max(0, Math.floor(afterSeq))}`
+}
+
+export function mediaMigrationReportUrl(jobId: string): string {
+  return `/api/media-migration/jobs/${encodeURIComponent(jobId)}/report`
 }
 
 export async function listMediaMigrationJobs(
@@ -1363,8 +1694,8 @@ export async function listMediaMigrationJobs(
   const params = new URLSearchParams({ limit: String(options.limit ?? 20) })
   if (options.uatMerchantId?.trim()) params.set('uat_merchant_id', options.uatMerchantId.trim())
   if (options.prodMerchantId?.trim()) params.set('prod_merchant_id', options.prodMerchantId.trim())
-  const body = await parseResponse<{ jobs: MediaMigrationJobSummary[] }>(await apiFetch(
-    `/api/media-migration/jobs?${params.toString()}`,
-  ))
+  const body = await parseResponse<{ jobs: MediaMigrationJobSummary[] }>(
+    await apiFetch(`/api/media-migration/jobs?${params.toString()}`),
+  )
   return body.jobs ?? []
 }

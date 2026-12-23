@@ -89,6 +89,12 @@ class Settings(BaseSettings):
     # /ajax/media-library/upload carries the image as base64 JSON and AM's ingress drops
     # bodies over ~10 MB with a bare 400 that never reaches the AM application.
     am_upload_max_body_bytes: int = 9_500_000
+    # Local UAT -> Prod asset sync video staging, chunking, and persisted log settings.
+    asset_sync_temp_dir: str = ""
+    asset_sync_log_dir: str = ""
+    asset_sync_min_free_gb: float = 5.0
+    asset_sync_video_block_mb: int = 8
+    asset_sync_cloud_copy_block_mb: int = 32
     am_media_storage_service_key: str = ""
     am_media_storage_base_path: str = "/fbr-uat/product"
     # Local development only: skips the AM Console session check so the
@@ -142,6 +148,14 @@ class Settings(BaseSettings):
     def skills_path(self) -> Path:
         path = Path(self.skills_dir)
         return (path if path.is_absolute() else BACKEND_DIR / path).resolve()
+
+    @property
+    def asset_sync_log_path(self) -> Path:
+        raw = str(self.asset_sync_log_dir or "").strip()
+        if raw:
+            path = Path(raw)
+            return (path if path.is_absolute() else BACKEND_DIR / path).resolve()
+        return (PROJECT_DIR / ".logs" / "asset-sync").resolve()
 
     @property
     def cos_enabled(self) -> bool:

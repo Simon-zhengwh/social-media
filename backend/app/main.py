@@ -163,6 +163,42 @@ def _initialize_indexes(db, settings=None) -> None:
     db[media_migration_service.ITEM_COLLECTION].create_index(
         [("uat_merchant_id", 1), ("prod_merchant_id", 1), ("updated_at", -1)]
     )
+    db[media_migration_service.ITEM_COLLECTION].create_index(
+        [("uat_merchant_id", 1), ("prod_merchant_id", 1), ("source_key", 1)]
+    )
+    db[media_migration_service.ITEM_COLLECTION].create_index(
+        [
+            ("uat_base_url", 1),
+            ("uat_merchant_id", 1),
+            ("prod_base_url", 1),
+            ("prod_merchant_id", 1),
+            ("sha256", 1),
+        ]
+    )
+    db[media_migration_service.ASSET_ITEM_COLLECTION].create_index(
+        [
+            ("uat_base_url", 1),
+            ("uat_merchant_id", 1),
+            ("prod_base_url", 1),
+            ("prod_merchant_id", 1),
+            ("asset_type", 1),
+            ("source_id", 1),
+        ],
+        unique=True,
+    )
+    db[media_migration_service.ASSET_ITEM_COLLECTION].create_index(
+        [("uat_merchant_id", 1), ("prod_merchant_id", 1), ("asset_type", 1), ("updated_at", -1)]
+    )
+    db[media_migration_service.ASSET_ITEM_COLLECTION].create_index(
+        [
+            ("uat_base_url", 1),
+            ("uat_merchant_id", 1),
+            ("prod_base_url", 1),
+            ("prod_merchant_id", 1),
+            ("asset_type", 1),
+            ("source_sha256", 1),
+        ]
+    )
     db[media_migration_service.JOB_COLLECTION].create_index([("status", 1)])
     db[media_migration_service.JOB_COLLECTION].create_index([("created_at", -1)])
     db[media_migration_service.JOB_COLLECTION].create_index(
@@ -170,6 +206,23 @@ def _initialize_indexes(db, settings=None) -> None:
     )
     db[media_migration_service.JOB_COLLECTION].create_index(
         [("prod_merchant_id", 1), ("created_at", -1)]
+    )
+    db[media_migration_service.JOB_ITEM_COLLECTION].create_index(
+        [("job_id", 1), ("module", 1), ("seq", 1)]
+    )
+    db[media_migration_service.JOB_ITEM_COLLECTION].create_index(
+        [("job_id", 1), ("module", 1), ("source_id", 1)],
+        unique=True,
+    )
+    db[media_migration_service.JOB_ITEM_COLLECTION].create_index(
+        [("job_id", 1), ("status", 1), ("seq", 1)]
+    )
+    db[media_migration_service.LOG_COLLECTION].create_index(
+        [("job_id", 1), ("seq", 1)],
+        unique=True,
+    )
+    db[media_migration_service.LOG_COLLECTION].create_index(
+        [("job_id", 1), ("module", 1), ("level", 1), ("seq", 1)]
     )
 
 
