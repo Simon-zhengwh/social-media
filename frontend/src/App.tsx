@@ -8,6 +8,7 @@ import AgentTestPage from './components/AgentTestPage'
 import PosterEditStudio from './components/PosterEditStudio'
 import MaterialFilterPage from './components/MaterialFilterPage'
 import MediaMigrationPage from './components/MediaMigrationPage'
+import VideoReviewPage from './components/VideoReviewPage'
 import {
   ApiError,
   createAssetIndexRun,
@@ -50,6 +51,9 @@ function readView(): AppView {
   if (value === 'poster-edit') {
     return 'poster-edit'
   }
+  if (value === 'video-review') {
+    return 'video-review'
+  }
   return 'whole'
 }
 
@@ -73,6 +77,10 @@ function updateUrl(next: AppView) {
     // Folder/scheme tabs belong to the filter page only.
     url.searchParams.delete('folder')
     url.searchParams.delete('scheme')
+  }
+  if (next !== 'video-review') {
+    url.searchParams.delete('batch')
+    url.searchParams.delete('item')
   }
   window.history.replaceState({}, '', url)
 }
@@ -488,7 +496,7 @@ export default function App() {
   }
 
   return (
-    <div className="app-layout">
+    <div className={`app-layout${visibleView === 'video-review' ? ' is-video-review' : ''}`}>
       <Sidebar
         view={visibleView}
         onChange={handleViewChange}
@@ -532,6 +540,8 @@ export default function App() {
             onLoadAssets={() => void loadAssets()}
             onGoAssets={() => handleViewChange('assets')}
             />
+        ) : visibleView === 'video-review' ? (
+          <VideoReviewPage merchantId={initialMerchantId} />
  ) : visibleView === 'agent-tests' ? (
           <AgentTestPage />
         ) : visibleView === 'tasks' ? (

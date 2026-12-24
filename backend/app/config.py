@@ -106,6 +106,7 @@ class Settings(BaseSettings):
     social_media_url: str = "https://social-media.connexup-uat.net"
 
     max_upload_bytes: int = 20_000_000
+    max_video_review_bytes: int = 100_000_000
     image_compress_threshold_bytes: int = 10_000_000
     image_downscale_pixel_threshold: int = 25_000_000
     max_image_pixels: int = 60_000_000

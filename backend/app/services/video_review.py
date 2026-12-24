@@ -1,0 +1,758 @@
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from app.services.object_store import ObjectStoreError
+
+BATCH_COLLECTION = "video_review_batches"
+VERSION_COLLECTION = "video_review_versions"
+FEEDBACK_COLLECTION = "video_review_feedback"
+
+ALLOWED_BATCH_STATUSES = frozenset({"open", "approved", "archived"})
+ALLOWED_FEEDBACK_SCOPES = frozenset({"this_video", "long_term_rule"})
+ALLOWED_FEEDBACK_STATUSES = frozenset({"open", "resolved", "wontfix"})
+ALLOWED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".webm"})
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
+ITEM_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$")
+
+
+class VideoReviewError(Exception):
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return str(value)
+
+
+def _normalize_slug(raw: str) -> str:
+    slug = str(raw or "").strip().lower()
+    if not SLUG_RE.match(slug):
+        raise VideoReviewError(
+            400,
+            "invalid_slug",
+            "批次 slug 仅支持小写字母、数字、连字符和下划线（1-80 位）",
+        )
+    return slug
+
+
+def _normalize_item_id(raw: str) -> str:
+    item_id = str(raw or "").strip()
+    if not ITEM_ID_RE.match(item_id):
+        raise VideoReviewError(
+            400,
+            "invalid_item_id",
+            "视频条目 item_id 仅支持字母、数字、连字符和下划线（1-80 位）",
+        )
+    return item_id
+
+
+def _normalize_tags(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in raw:
+        text = str(value or "").strip()[:32]
+        if text and text not in seen:
+            seen.add(text)
+            result.append(text)
+    return result[:12]
+
+
+def _serialize_item(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "item_id": str(item.get("item_id") or ""),
+        "order": int(item.get("order") or 0),
+        "title": str(item.get("title") or ""),
+        "subtitle": str(item.get("subtitle") or ""),
+        "platform": str(item.get("platform") or ""),
+        "template_tag": str(item.get("template_tag") or ""),
+        "script_text": str(item.get("script_text") or ""),
+        "storyboard_text": str(item.get("storyboard_text") or ""),
+        "qa_summary": item.get("qa_summary"),
+        "current_version_id": item.get("current_version_id") or None,
+    }
+
+
+def _serialize_version(doc: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(doc["_id"]),
+        "batch_id": str(doc["batch_id"]),
+        "item_id": str(doc["item_id"]),
+        "version": int(doc["version"]),
+        "label": str(doc.get("label") or f"v{doc['version']}"),
+        "object_key": str(doc.get("object_key") or ""),
+        "video_url": str(doc.get("video_url") or ""),
+        "no_bgm_object_key": doc.get("no_bgm_object_key") or None,
+        "no_bgm_url": doc.get("no_bgm_url") or None,
+        "size_bytes": int(doc.get("size_bytes") or 0),
+        "duration_sec": float(doc["duration_sec"]) if doc.get("duration_sec") is not None else None,
+        "width": int(doc["width"]) if doc.get("width") is not None else None,
+        "height": int(doc["height"]) if doc.get("height") is not None else None,
+        "sha256": str(doc.get("sha256") or ""),
+        "change_note": str(doc.get("change_note") or ""),
+        "script_snapshot": str(doc.get("script_snapshot") or ""),
+        "storyboard_snapshot": str(doc.get("storyboard_snapshot") or ""),
+        "qa_snapshot": doc.get("qa_snapshot"),
+        "created_at": _iso(doc.get("created_at")),
+        "updated_at": _iso(doc.get("updated_at") or doc.get("created_at")),
+    }
+
+
+def _serialize_feedback(doc: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(doc["_id"]),
+        "batch_id": str(doc["batch_id"]),
+        "item_id": str(doc["item_id"]),
+        "version_id": str(doc.get("version_id") or ""),
+        "version": int(doc.get("version") or 1),
+        "timestamp_sec": round(float(doc.get("timestamp_sec") or 0.0), 1),
+        "end_sec": round(float(doc["end_sec"]), 1) if doc.get("end_sec") is not None else None,
+        "author_name": str(doc.get("author_name") or "匿名同事"),
+        "category_tags": list(doc.get("category_tags") or []),
+        "scope": str(doc.get("scope") or "this_video"),
+        "comment": str(doc.get("comment") or ""),
+        "status": str(doc.get("status") or "open"),
+        "created_at": _iso(doc.get("created_at")),
+        "updated_at": _iso(doc.get("updated_at") or doc.get("created_at")),
+    }
+
+
+def _find_batch(db: Any, batch_ref: str) -> dict[str, Any]:
+    ref = str(batch_ref or "").strip()
+    if not ref:
+        raise VideoReviewError(404, "batch_not_found", "未找到审片批次")
+    doc = db[BATCH_COLLECTION].find_one({"_id": ref})
+    if doc is None:
+        doc = db[BATCH_COLLECTION].find_one({"slug": ref.lower()})
+    if doc is None:
+        raise VideoReviewError(404, "batch_not_found", f"未找到审片批次：{ref}")
+    return doc
+
+
+def _merge_items(
+    existing_items: list[dict[str, Any]],
+    incoming_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {
+        str(item["item_id"]): dict(item) for item in existing_items if item.get("item_id")
+    }
+    ordered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, raw in enumerate(incoming_items, start=1):
+        item_id = _normalize_item_id(str(raw.get("item_id") or ""))
+        if item_id in seen:
+            raise VideoReviewError(400, "duplicate_item_id", f"重复的视频条目：{item_id}")
+        seen.add(item_id)
+        prev = by_id.get(item_id, {})
+        current_version_id = raw.get("current_version_id")
+        if current_version_id is None:
+            current_version_id = prev.get("current_version_id")
+        ordered.append(
+            {
+                "item_id": item_id,
+                "order": int(raw.get("order") if raw.get("order") is not None else idx),
+                "title": str(raw.get("title") or prev.get("title") or item_id).strip(),
+                "subtitle": str(
+                    raw.get("subtitle") if raw.get("subtitle") is not None else prev.get("subtitle") or ""
+                ).strip(),
+                "platform": str(
+                    raw.get("platform") if raw.get("platform") is not None else prev.get("platform") or ""
+                ).strip(),
+                "template_tag": str(
+                    raw.get("template_tag")
+                    if raw.get("template_tag") is not None
+                    else prev.get("template_tag") or ""
+                ).strip(),
+                "script_text": str(
+                    raw.get("script_text")
+                    if raw.get("script_text") is not None
+                    else prev.get("script_text") or ""
+                ),
+                "storyboard_text": str(
+                    raw.get("storyboard_text")
+                    if raw.get("storyboard_text") is not None
+                    else prev.get("storyboard_text") or ""
+                ),
+                "qa_summary": (
+                    raw.get("qa_summary")
+                    if raw.get("qa_summary") is not None
+                    else prev.get("qa_summary")
+                ),
+                "current_version_id": current_version_id or None,
+            }
+        )
+    ordered.sort(key=lambda item: (item["order"], item["item_id"]))
+    return ordered
+
+
+def _serialize_batch_summary(db: Any, doc: dict[str, Any]) -> dict[str, Any]:
+    batch_id = str(doc["_id"])
+    version_count = int(db[VERSION_COLLECTION].count_documents({"batch_id": batch_id}))
+    feedback_docs = list(db[FEEDBACK_COLLECTION].find({"batch_id": batch_id}).sort("created_at", -1))
+    open_count = sum(1 for fb in feedback_docs if fb.get("status", "open") == "open")
+    rule_count = sum(1 for fb in feedback_docs if fb.get("scope") == "long_term_rule")
+    items = doc.get("items") or []
+    return {
+        "id": batch_id,
+        "slug": str(doc.get("slug") or ""),
+        "title": str(doc.get("title") or ""),
+        "description": str(doc.get("description") or ""),
+        "status": str(doc.get("status") or "open"),
+        "item_count": len(items),
+        "version_count": version_count,
+        "open_feedback_count": open_count,
+        "total_feedback_count": len(feedback_docs),
+        "long_term_rule_count": rule_count,
+        "created_at": _iso(doc.get("created_at")),
+        "updated_at": _iso(doc.get("updated_at") or doc.get("created_at")),
+    }
+
+
+def list_batches(db: Any) -> dict[str, Any]:
+    docs = list(db[BATCH_COLLECTION].find({}).sort("created_at", -1))
+    rule_count = int(db[FEEDBACK_COLLECTION].count_documents({"scope": "long_term_rule"}))
+    return {
+        "items": [_serialize_batch_summary(db, doc) for doc in docs],
+        "merchant_long_term_rule_count": rule_count,
+    }
+
+
+def upsert_batch(db: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    slug = _normalize_slug(str(payload.get("slug") or ""))
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        raise VideoReviewError(400, "missing_title", "请填写批次标题")
+    status = str(payload.get("status") or "open").strip()
+    if status not in ALLOWED_BATCH_STATUSES:
+        raise VideoReviewError(400, "invalid_status", "批次状态无效")
+
+    now = _now()
+    existing = db[BATCH_COLLECTION].find_one({"slug": slug})
+    incoming_items = payload.get("items")
+    if existing is None:
+        items = _merge_items([], list(incoming_items or []))
+        batch_id = str(payload.get("id") or f"vrb_{uuid.uuid4().hex[:12]}")
+        doc = {
+            "_id": batch_id,
+            "slug": slug,
+            "title": title,
+            "description": str(payload.get("description") or "").strip(),
+            "status": status,
+            "items": items,
+            "created_at": now,
+            "updated_at": now,
+        }
+        db[BATCH_COLLECTION].insert_one(doc)
+    else:
+        batch_id = str(existing["_id"])
+        items = (
+            _merge_items(list(existing.get("items") or []), list(incoming_items))
+            if incoming_items is not None
+            else list(existing.get("items") or [])
+        )
+        description = (
+            str(payload.get("description")).strip()
+            if payload.get("description") is not None
+            else str(existing.get("description") or "")
+        )
+        db[BATCH_COLLECTION].update_one(
+            {"_id": batch_id},
+            {
+                "$set": {
+                    "title": title,
+                    "description": description,
+                    "status": status,
+                    "items": items,
+                    "updated_at": now,
+                }
+            },
+        )
+    return get_batch_detail(db, batch_id)
+
+
+def patch_batch(db: Any, batch_ref: str, payload: dict[str, Any]) -> dict[str, Any]:
+    existing = _find_batch(db, batch_ref)
+    batch_id = str(existing["_id"])
+    updates: dict[str, Any] = {"updated_at": _now()}
+    if payload.get("title") is not None:
+        title = str(payload["title"]).strip()
+        if not title:
+            raise VideoReviewError(400, "missing_title", "批次标题不能为空")
+        updates["title"] = title
+    if payload.get("description") is not None:
+        updates["description"] = str(payload["description"]).strip()
+    if payload.get("status") is not None:
+        status = str(payload["status"]).strip()
+        if status not in ALLOWED_BATCH_STATUSES:
+            raise VideoReviewError(400, "invalid_status", "批次状态无效")
+        updates["status"] = status
+    if payload.get("items") is not None:
+        updates["items"] = _merge_items(
+            list(existing.get("items") or []), list(payload["items"])
+        )
+    db[BATCH_COLLECTION].update_one({"_id": batch_id}, {"$set": updates})
+    return get_batch_detail(db, batch_id)
+
+
+def get_batch_detail(db: Any, batch_ref: str) -> dict[str, Any]:
+    doc = _find_batch(db, batch_ref)
+    batch_id = str(doc["_id"])
+    versions = list(db[VERSION_COLLECTION].find({"batch_id": batch_id}).sort("created_at", -1))
+    versions_by_item: dict[str, list[dict[str, Any]]] = {}
+    for ver in versions:
+        item_id = str(ver.get("item_id") or "")
+        versions_by_item.setdefault(item_id, []).append(_serialize_version(ver))
+    for item_versions in versions_by_item.values():
+        item_versions.sort(key=lambda item: item["version"], reverse=True)
+
+    feedback_docs = list(db[FEEDBACK_COLLECTION].find({"batch_id": batch_id}).sort("created_at", -1))
+    feedback_list = [_serialize_feedback(fb) for fb in feedback_docs]
+    feedback_list.sort(key=lambda fb: (fb["item_id"], fb["timestamp_sec"], fb["created_at"] or ""))
+
+    open_by_item: dict[str, int] = {}
+    rules_by_item: dict[str, int] = {}
+    for fb in feedback_list:
+        iid = fb["item_id"]
+        if fb["status"] == "open":
+            open_by_item[iid] = open_by_item.get(iid, 0) + 1
+        if fb["scope"] == "long_term_rule":
+            rules_by_item[iid] = rules_by_item.get(iid, 0) + 1
+
+    items_out: list[dict[str, Any]] = []
+    for raw_item in sorted(
+        list(doc.get("items") or []),
+        key=lambda item: (int(item.get("order") or 0), str(item.get("item_id") or "")),
+    ):
+        item = _serialize_item(raw_item)
+        item_versions = versions_by_item.get(item["item_id"], [])
+        if not item["current_version_id"] and item_versions:
+            item["current_version_id"] = item_versions[0]["id"]
+        item["versions"] = item_versions
+        item["open_feedback_count"] = open_by_item.get(item["item_id"], 0)
+        item["long_term_rule_count"] = rules_by_item.get(item["item_id"], 0)
+        items_out.append(item)
+
+    open_total = sum(1 for fb in feedback_list if fb["status"] == "open")
+    rule_total = sum(1 for fb in feedback_list if fb["scope"] == "long_term_rule")
+    return {
+        "id": batch_id,
+        "slug": str(doc.get("slug") or ""),
+        "title": str(doc.get("title") or ""),
+        "description": str(doc.get("description") or ""),
+        "status": str(doc.get("status") or "open"),
+        "item_count": len(items_out),
+        "version_count": len(versions),
+        "open_feedback_count": open_total,
+        "total_feedback_count": len(feedback_list),
+        "long_term_rule_count": rule_total,
+        "items": items_out,
+        "feedback": feedback_list,
+        "created_at": _iso(doc.get("created_at")),
+        "updated_at": _iso(doc.get("updated_at") or doc.get("created_at")),
+    }
+
+
+def _video_extension(filename: str) -> str:
+    ext = Path(filename or "video.mp4").suffix.lower()
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        raise VideoReviewError(
+            415,
+            "unsupported_video_format",
+            f"仅支持上传 {', '.join(sorted(ALLOWED_VIDEO_EXTENSIONS))} 视频格式",
+        )
+    return ext
+
+
+def _local_media_url(merchant_id: str, version_id: str, *, variant: str = "main") -> str:
+    base = f"/api/merchants/{quote(merchant_id, safe='')}/video-review/versions/{quote(version_id, safe='')}/media"
+    return f"{base}?variant=no_bgm" if variant == "no_bgm" else base
+
+
+def create_version(
+    db: Any,
+    store: Any,
+    *,
+    merchant_id: str,
+    batch_ref: str,
+    item_id: str,
+    video_path: Path,
+    original_filename: str,
+    content_type: str,
+    size_bytes: int,
+    sha256_hex: str,
+    label: str = "",
+    change_note: str = "",
+    duration_sec: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    script_snapshot: str = "",
+    storyboard_snapshot: str = "",
+    qa_snapshot: Any = None,
+    no_bgm_path: Path | None = None,
+    no_bgm_filename: str = "",
+    replace_version: int | None = None,
+) -> dict[str, Any]:
+    batch = _find_batch(db, batch_ref)
+    batch_id = str(batch["_id"])
+    items = list(batch.get("items") or [])
+    target_idx = next(
+        (idx for idx, item in enumerate(items) if str(item.get("item_id")) == item_id),
+        None,
+    )
+    if target_idx is None:
+        raise VideoReviewError(404, "item_not_found", f"批次中不存在视频条目：{item_id}")
+
+    ext = _video_extension(original_filename)
+    safe_content_type = content_type.strip().lower() if content_type else "video/mp4"
+    if not safe_content_type.startswith("video/"):
+        safe_content_type = "video/mp4"
+
+    existing_versions = list(
+        db[VERSION_COLLECTION]
+        .find({"batch_id": batch_id, "item_id": item_id})
+        .sort("version", -1)
+    )
+
+    existing_doc = None
+    if replace_version is not None:
+        if replace_version < 1:
+            raise VideoReviewError(400, "invalid_version", "版本号必须 >= 1")
+        version_number = int(replace_version)
+        existing_doc = next(
+            (doc for doc in existing_versions if int(doc.get("version") or 0) == version_number),
+            None,
+        )
+    else:
+        max_version = int(existing_versions[0]["version"]) if existing_versions else 0
+        version_number = max_version + 1
+
+    version_id = (
+        str(existing_doc["_id"]) if existing_doc is not None else f"vrv_{uuid.uuid4().hex[:12]}"
+    )
+    object_key = f"artifacts/video-review/{batch_id}/{item_id}/v{version_number}-{uuid.uuid4().hex[:8]}{ext}"
+    try:
+        stored = store.put_file(object_key, video_path, safe_content_type)
+    except ObjectStoreError as exc:
+        raise VideoReviewError(502, "video_upload_failed", str(exc)) from exc
+
+    remote_url = stored.get("url") if isinstance(stored, dict) else None
+    video_url = str(remote_url) if remote_url else _local_media_url(merchant_id, version_id)
+
+    no_bgm_key = (existing_doc or {}).get("no_bgm_object_key")
+    no_bgm_url = (existing_doc or {}).get("no_bgm_url")
+    if no_bgm_path is not None:
+        nb_ext = _video_extension(no_bgm_filename or "no_bgm.mp4")
+        no_bgm_key = (
+            f"artifacts/video-review/{batch_id}/{item_id}/"
+            f"v{version_number}-nobgm-{uuid.uuid4().hex[:8]}{nb_ext}"
+        )
+        try:
+            nb_stored = store.put_file(no_bgm_key, no_bgm_path, "video/mp4")
+        except ObjectStoreError as exc:
+            raise VideoReviewError(502, "video_upload_failed", str(exc)) from exc
+        nb_remote = nb_stored.get("url") if isinstance(nb_stored, dict) else None
+        no_bgm_url = (
+            str(nb_remote)
+            if nb_remote
+            else _local_media_url(merchant_id, version_id, variant="no_bgm")
+        )
+
+    now = _now()
+    final_label = label.strip() or f"v{version_number}"
+    doc = {
+        "_id": version_id,
+        "batch_id": batch_id,
+        "item_id": item_id,
+        "version": version_number,
+        "label": final_label,
+        "object_key": object_key,
+        "video_url": video_url,
+        "no_bgm_object_key": no_bgm_key or None,
+        "no_bgm_url": no_bgm_url or None,
+        "size_bytes": int(stored.get("size") or size_bytes) if isinstance(stored, dict) else size_bytes,
+        "duration_sec": round(float(duration_sec), 2) if duration_sec is not None else None,
+        "width": int(width) if width is not None else None,
+        "height": int(height) if height is not None else None,
+        "sha256": sha256_hex,
+        "change_note": change_note.strip(),
+        "script_snapshot": script_snapshot,
+        "storyboard_snapshot": storyboard_snapshot,
+        "qa_snapshot": qa_snapshot,
+        "created_at": (existing_doc or {}).get("created_at") or now,
+        "updated_at": now,
+    }
+    if existing_doc is None:
+        db[VERSION_COLLECTION].insert_one(doc)
+    else:
+        db[VERSION_COLLECTION].replace_one({"_id": version_id}, doc)
+
+    # Point item.current_version_id at the highest version number.
+    highest_version = max(
+        [version_number, *[int(v.get("version") or 0) for v in existing_versions]]
+    )
+    if version_number >= highest_version or not items[target_idx].get("current_version_id"):
+        items[target_idx]["current_version_id"] = version_id
+    db[BATCH_COLLECTION].update_one(
+        {"_id": batch_id},
+        {"$set": {"items": items, "updated_at": now}},
+    )
+    return _serialize_version(doc)
+
+
+def get_version_media(
+    db: Any,
+    store: Any,
+    version_id: str,
+    *,
+    variant: str = "main",
+) -> tuple[Path | None, str | None]:
+    doc = db[VERSION_COLLECTION].find_one({"_id": str(version_id or "").strip()})
+    if doc is None:
+        raise VideoReviewError(404, "version_not_found", "未找到视频版本")
+    if variant == "no_bgm":
+        key = str(doc.get("no_bgm_object_key") or "")
+        url = str(doc.get("no_bgm_url") or "")
+    else:
+        key = str(doc.get("object_key") or "")
+        url = str(doc.get("video_url") or "")
+    if not key:
+        raise VideoReviewError(404, "media_not_found", "该版本没有对应的视频文件")
+    local_path = store.local_path(key) if hasattr(store, "local_path") else None
+    if local_path is not None and local_path.is_file():
+        return local_path, None
+    if url.startswith("http://") or url.startswith("https://"):
+        return None, url
+    raise VideoReviewError(404, "media_not_found", "视频文件不可用")
+
+
+def create_feedback(
+    db: Any,
+    *,
+    batch_ref: str,
+    item_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    batch = _find_batch(db, batch_ref)
+    batch_id = str(batch["_id"])
+    item = next(
+        (row for row in (batch.get("items") or []) if str(row.get("item_id")) == item_id),
+        None,
+    )
+    if item is None:
+        raise VideoReviewError(404, "item_not_found", f"批次中不存在视频条目：{item_id}")
+
+    comment = str(payload.get("comment") or "").strip()
+    if not comment:
+        raise VideoReviewError(400, "empty_comment", "请填写审片意见")
+    author_name = str(payload.get("author_name") or "").strip()[:40]
+    if not author_name:
+        raise VideoReviewError(400, "empty_author", "请填写你的昵称")
+    scope = str(payload.get("scope") or "this_video").strip()
+    if scope not in ALLOWED_FEEDBACK_SCOPES:
+        raise VideoReviewError(400, "invalid_scope", "作用域仅支持 this_video 或 long_term_rule")
+
+    version_id = str(payload.get("version_id") or item.get("current_version_id") or "").strip()
+    version_num = 1
+    if version_id:
+        ver_doc = db[VERSION_COLLECTION].find_one({"_id": version_id})
+        if ver_doc is None or str(ver_doc.get("batch_id")) != batch_id or str(ver_doc.get("item_id")) != item_id:
+            raise VideoReviewError(404, "version_not_found", "指定的视频版本不存在")
+        version_num = int(ver_doc.get("version") or 1)
+    else:
+        latest = list(
+            db[VERSION_COLLECTION]
+            .find({"batch_id": batch_id, "item_id": item_id})
+            .sort("version", -1)
+            .limit(1)
+        )
+        if latest:
+            version_id = str(latest[0]["_id"])
+            version_num = int(latest[0].get("version") or 1)
+
+    timestamp_sec = max(0.0, round(float(payload.get("timestamp_sec") or 0.0), 1))
+    raw_end = payload.get("end_sec")
+    end_sec = max(timestamp_sec, round(float(raw_end), 1)) if raw_end is not None else None
+    now = _now()
+    doc = {
+        "_id": f"vrf_{uuid.uuid4().hex[:12]}",
+        "batch_id": batch_id,
+        "item_id": item_id,
+        "version_id": version_id,
+        "version": version_num,
+        "timestamp_sec": timestamp_sec,
+        "end_sec": end_sec,
+        "author_name": author_name,
+        "category_tags": _normalize_tags(payload.get("category_tags")),
+        "scope": scope,
+        "comment": comment[:2000],
+        "status": "open",
+        "created_at": now,
+        "updated_at": now,
+    }
+    db[FEEDBACK_COLLECTION].insert_one(doc)
+    return _serialize_feedback(doc)
+
+
+def update_feedback(db: Any, feedback_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    doc = db[FEEDBACK_COLLECTION].find_one({"_id": str(feedback_id or "").strip()})
+    if doc is None:
+        raise VideoReviewError(404, "feedback_not_found", "未找到该条审片意见")
+    updates: dict[str, Any] = {"updated_at": _now()}
+    if payload.get("status") is not None:
+        status = str(payload["status"]).strip()
+        if status not in ALLOWED_FEEDBACK_STATUSES:
+            raise VideoReviewError(400, "invalid_status", "意见状态无效")
+        updates["status"] = status
+    if payload.get("scope") is not None:
+        scope = str(payload["scope"]).strip()
+        if scope not in ALLOWED_FEEDBACK_SCOPES:
+            raise VideoReviewError(400, "invalid_scope", "作用域仅支持 this_video 或 long_term_rule")
+        updates["scope"] = scope
+    if payload.get("comment") is not None:
+        comment = str(payload["comment"]).strip()
+        if not comment:
+            raise VideoReviewError(400, "empty_comment", "审片意见不能为空")
+        updates["comment"] = comment[:2000]
+    if payload.get("author_name") is not None:
+        author = str(payload["author_name"]).strip()[:40]
+        if author:
+            updates["author_name"] = author
+    if payload.get("category_tags") is not None:
+        updates["category_tags"] = _normalize_tags(payload["category_tags"])
+    if payload.get("timestamp_sec") is not None:
+        updates["timestamp_sec"] = max(0.0, round(float(payload["timestamp_sec"]), 1))
+    if "end_sec" in payload:
+        raw_end = payload.get("end_sec")
+        updates["end_sec"] = round(float(raw_end), 1) if raw_end is not None else None
+    db[FEEDBACK_COLLECTION].update_one({"_id": doc["_id"]}, {"$set": updates})
+    refreshed = db[FEEDBACK_COLLECTION].find_one({"_id": doc["_id"]})
+    return _serialize_feedback(refreshed or {**doc, **updates})
+
+
+def delete_feedback(db: Any, feedback_id: str) -> None:
+    result = db[FEEDBACK_COLLECTION].delete_one({"_id": str(feedback_id or "").strip()})
+    if result.deleted_count == 0:
+        raise VideoReviewError(404, "feedback_not_found", "未找到该条审片意见")
+
+
+def export_batch(db: Any, merchant_id: str, batch_ref: str) -> dict[str, Any]:
+    detail = get_batch_detail(db, batch_ref)
+    feedback_by_item: dict[str, list[dict[str, Any]]] = {}
+    long_term_rules: list[dict[str, Any]] = []
+    item_title_by_id = {item["item_id"]: item["title"] for item in detail["items"]}
+
+    for fb in detail["feedback"]:
+        feedback_by_item.setdefault(fb["item_id"], []).append(fb)
+        if fb["scope"] == "long_term_rule":
+            long_term_rules.append(
+                {
+                    **fb,
+                    "batch_id": detail["id"],
+                    "batch_slug": detail["slug"],
+                    "batch_title": detail["title"],
+                    "item_title": item_title_by_id.get(fb["item_id"], fb["item_id"]),
+                }
+            )
+
+    items_export = []
+    for item in detail["items"]:
+        item_fb = sorted(
+            feedback_by_item.get(item["item_id"], []),
+            key=lambda row: (row["timestamp_sec"], row["created_at"] or ""),
+        )
+        items_export.append(
+            {
+                "item_id": item["item_id"],
+                "order": item["order"],
+                "title": item["title"],
+                "subtitle": item["subtitle"],
+                "platform": item["platform"],
+                "template_tag": item["template_tag"],
+                "script_text": item["script_text"],
+                "storyboard_text": item["storyboard_text"],
+                "qa_summary": item["qa_summary"],
+                "current_version_id": item["current_version_id"],
+                "versions": item["versions"],
+                "feedback": item_fb,
+            }
+        )
+
+    return {
+        "schema_version": "video_review_export.v1",
+        "exported_at": _iso(_now()),
+        "merchant_id": merchant_id,
+        "batch": {
+            "id": detail["id"],
+            "slug": detail["slug"],
+            "title": detail["title"],
+            "description": detail["description"],
+            "status": detail["status"],
+        },
+        "stats": {
+            "item_count": detail["item_count"],
+            "version_count": detail["version_count"],
+            "total_feedback_count": detail["total_feedback_count"],
+            "open_feedback_count": detail["open_feedback_count"],
+            "resolved_feedback_count": sum(
+                1 for fb in detail["feedback"] if fb["status"] == "resolved"
+            ),
+            "long_term_rule_count": len(long_term_rules),
+        },
+        "long_term_rules": long_term_rules,
+        "items": items_export,
+    }
+
+
+def export_long_term_rules(db: Any, merchant_id: str) -> dict[str, Any]:
+    rules = list(
+        db[FEEDBACK_COLLECTION]
+        .find({"scope": "long_term_rule"})
+        .sort("created_at", -1)
+    )
+    batches_by_id = {
+        str(doc["_id"]): doc for doc in db[BATCH_COLLECTION].find({}).sort("created_at", -1)
+    }
+    items_out: list[dict[str, Any]] = []
+    for raw in rules:
+        fb = _serialize_feedback(raw)
+        batch = batches_by_id.get(fb["batch_id"]) or {}
+        item_title = fb["item_id"]
+        for row in batch.get("items") or []:
+            if str(row.get("item_id")) == fb["item_id"]:
+                item_title = str(row.get("title") or fb["item_id"])
+                break
+        items_out.append(
+            {
+                **fb,
+                "batch_slug": str(batch.get("slug") or ""),
+                "batch_title": str(batch.get("title") or ""),
+                "item_title": item_title,
+            }
+        )
+    return {
+        "schema_version": "video_review_rules.v1",
+        "exported_at": _iso(_now()),
+        "merchant_id": merchant_id,
+        "total_rules": len(items_out),
+        "long_term_rules": items_out,
+    }

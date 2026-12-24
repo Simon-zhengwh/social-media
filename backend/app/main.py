@@ -29,6 +29,7 @@ from app.routes import (
     poster_series,
     prompts,
     task_center,
+    video_review,
     whole_image,
 )
 from app.services.core_ai import CoreAIClient
@@ -45,6 +46,7 @@ from app.services import (
 from app.services import material_filter_files, material_filter_uat_sync
 from app.services import material_filters as material_filter_store
 from app.services import media_migration as media_migration_service
+from app.services import video_review as video_review_service
 from app.services.am_client import AMClient
 from app.services.core_ai import CoreAIClient
 from app.services.media_object_store import create_merchant_store
@@ -223,6 +225,35 @@ def _initialize_indexes(db, settings=None) -> None:
     )
     db[media_migration_service.LOG_COLLECTION].create_index(
         [("job_id", 1), ("module", 1), ("level", 1), ("seq", 1)]
+    )
+    # Online video review indexes (notablescan-safe with merchant_id prefix).
+    db[video_review_service.BATCH_COLLECTION].create_index(
+        [("merchant_id", 1), ("created_at", -1)]
+    )
+    db[video_review_service.BATCH_COLLECTION].create_index(
+        [("merchant_id", 1), ("slug", 1)],
+        unique=True,
+    )
+    db[video_review_service.VERSION_COLLECTION].create_index(
+        [("merchant_id", 1), ("batch_id", 1), ("item_id", 1), ("version", -1)]
+    )
+    db[video_review_service.VERSION_COLLECTION].create_index(
+        [("merchant_id", 1), ("batch_id", 1), ("created_at", -1)]
+    )
+    db[video_review_service.FEEDBACK_COLLECTION].create_index(
+        [("merchant_id", 1), ("batch_id", 1), ("item_id", 1), ("timestamp_sec", 1)]
+    )
+    db[video_review_service.FEEDBACK_COLLECTION].create_index(
+        [("merchant_id", 1), ("batch_id", 1), ("created_at", -1)]
+    )
+    db[video_review_service.FEEDBACK_COLLECTION].create_index(
+        [("merchant_id", 1), ("batch_id", 1), ("scope", 1), ("created_at", -1)]
+    )
+    db[video_review_service.FEEDBACK_COLLECTION].create_index(
+        [("merchant_id", 1), ("version_id", 1), ("timestamp_sec", 1)]
+    )
+    db[video_review_service.FEEDBACK_COLLECTION].create_index(
+        [("merchant_id", 1), ("scope", 1), ("created_at", -1)]
     )
 
 
@@ -416,6 +447,7 @@ merchant_router.include_router(poster_series.router)
 merchant_router.include_router(poster_edit.router)
 merchant_router.include_router(material_filters.router)
 merchant_router.include_router(asset_index.router)
+merchant_router.include_router(video_review.router)
 app.include_router(merchant_router)
 app.include_router(platforms.router)
 # One-off local operator tool: every route inside re-checks the local bypass gate.
@@ -448,6 +480,14 @@ async def material_filter_sync_error_handler(_: Request, exc) -> JSONResponse:
 
 @app.exception_handler(media_migration_service.MediaMigrationError)
 async def media_migration_error_handler(_: Request, exc) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
+@app.exception_handler(video_review_service.VideoReviewError)
+async def video_review_error_handler(_: Request, exc) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},

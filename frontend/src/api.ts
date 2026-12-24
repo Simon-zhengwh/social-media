@@ -42,6 +42,14 @@ import type {
   MaterialGroupMergeRequest,
   MaterialRecognitionRequest,
   MaterialFileAttemptsPage,
+  VideoReviewBatchDetail,
+  VideoReviewBatchesResponse,
+  VideoReviewExport,
+  VideoReviewFeedback,
+  VideoReviewFeedbackStatus,
+  VideoReviewRulesExport,
+  VideoReviewScope,
+  VideoReviewVersion,
 } from './types'
 
 
@@ -1698,4 +1706,92 @@ export async function listMediaMigrationJobs(
     await apiFetch(`/api/media-migration/jobs?${params.toString()}`),
   )
   return body.jobs ?? []
+}
+
+// ---------- Video review ----------
+
+export async function listVideoReviewBatches(): Promise<VideoReviewBatchesResponse> {
+  return parseResponse(await apiFetch('/api/video-review/batches'))
+}
+
+export async function getVideoReviewBatch(batchRef: string): Promise<VideoReviewBatchDetail> {
+  return parseResponse(await apiFetch(`/api/video-review/batches/${encodeURIComponent(batchRef)}`))
+}
+
+export async function uploadVideoReviewVersion(
+  batchRef: string,
+  itemId: string,
+  formData: FormData,
+): Promise<VideoReviewVersion> {
+  return parseResponse(
+    await apiFetch(
+      `/api/video-review/batches/${encodeURIComponent(batchRef)}/items/${encodeURIComponent(itemId)}/versions`,
+      {
+        method: 'POST',
+        body: formData,
+      },
+    ),
+  )
+}
+
+export async function createVideoReviewFeedback(
+  batchRef: string,
+  itemId: string,
+  payload: {
+    version_id?: string
+    timestamp_sec: number
+    end_sec?: number | null
+    author_name: string
+    category_tags: string[]
+    scope: VideoReviewScope
+    comment: string
+  },
+): Promise<VideoReviewFeedback> {
+  return parseResponse(
+    await apiFetch(
+      `/api/video-review/batches/${encodeURIComponent(batchRef)}/items/${encodeURIComponent(itemId)}/feedback`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+  )
+}
+
+export async function updateVideoReviewFeedback(
+  feedbackId: string,
+  payload: {
+    status?: VideoReviewFeedbackStatus
+    scope?: VideoReviewScope
+    comment?: string
+    category_tags?: string[]
+    timestamp_sec?: number
+  },
+): Promise<VideoReviewFeedback> {
+  return parseResponse(
+    await apiFetch(`/api/video-review/feedback/${encodeURIComponent(feedbackId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+}
+
+export async function deleteVideoReviewFeedback(feedbackId: string): Promise<void> {
+  await parseResponse(
+    await apiFetch(`/api/video-review/feedback/${encodeURIComponent(feedbackId)}`, {
+      method: 'DELETE',
+    }),
+  )
+}
+
+export async function exportVideoReviewBatch(batchRef: string): Promise<VideoReviewExport> {
+  return parseResponse(
+    await apiFetch(`/api/video-review/batches/${encodeURIComponent(batchRef)}/export`),
+  )
+}
+
+export async function exportVideoReviewRules(): Promise<VideoReviewRulesExport> {
+  return parseResponse(await apiFetch('/api/video-review/export-rules'))
 }

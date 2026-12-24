@@ -99,6 +99,104 @@ class MediaObjectStore:
             )
             raise
 
+    def put_file(
+        self,
+        key: str,
+        file_path: Path,
+        content_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        """Stream a local file straight to Azure BlockBlob without buffering it in RAM."""
+        kind = self._kind(key)
+        filename = Path(key).name
+        size = file_path.stat().st_size
+        now = datetime.now(timezone.utc)
+        existing = self.db.media_objects.find_one({"_id": key})
+        if existing and existing.get("status") == "ready":
+            raise ObjectStoreError("对象键已存在，拒绝覆盖不可变文件")
+        self.db.media_objects.replace_one(
+            {"_id": key},
+            {
+                "_id": key,
+                "logical_key": key,
+                "kind": kind,
+                "status": "pending",
+                "file_key": None,
+                "url": None,
+                "size": None,
+                "content_type": content_type,
+                "created_at": (existing or {}).get("created_at") or now,
+                "updated_at": now,
+            },
+            upsert=True,
+        )
+        try:
+            ticket = self.am.initiate_media_upload(
+                merchant_id=self.merchant_id,
+                kind=kind,
+                filename=filename,
+            )
+            self.db.media_objects.update_one(
+                {"_id": key},
+                {
+                    "$set": {
+                        "file_key": ticket.file_key,
+                        "status": "uploading",
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                },
+            )
+
+            def _chunks():
+                with file_path.open("rb") as handle:
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
+
+            upload_timeout = max(float(self.settings.am_timeout_seconds), 300.0)
+            try:
+                with httpx.Client(timeout=upload_timeout, follow_redirects=True) as client:
+                    response = client.put(
+                        ticket.upload_url,
+                        content=_chunks(),
+                        headers={
+                            "Content-Type": content_type,
+                            "x-ms-blob-type": "BlockBlob",
+                            "Content-Length": str(size),
+                        },
+                    )
+            except httpx.RequestError as exc:
+                raise ObjectStoreError("Azure 流式上传连接失败") from exc
+            if response.status_code not in {200, 201}:
+                raise ObjectStoreError(f"Azure 上传失败（HTTP {response.status_code}）")
+            completed = self.am.complete_media_upload(
+                merchant_id=self.merchant_id,
+                kind=kind,
+                file_key=ticket.file_key,
+            )
+            url = str(completed["url"])
+            completed_size = int(completed["size"])
+            self.db.media_objects.update_one(
+                {"_id": key},
+                {
+                    "$set": {
+                        "status": "ready",
+                        "url": url,
+                        "size": completed_size,
+                        "confirmed_at": datetime.now(timezone.utc),
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                },
+            )
+            return {"key": key, "url": url, "size": completed_size}
+        except (AMClientError, ObjectStoreError, OSError, ValueError):
+            self.db.media_objects.update_one(
+                {"_id": key},
+                {"$set": {"status": "orphaned", "updated_at": datetime.now(timezone.utc)}},
+            )
+            raise
+
     def get_bytes(self, key: str) -> bytes:
         mapping = self._ready_mapping(key)
         try:

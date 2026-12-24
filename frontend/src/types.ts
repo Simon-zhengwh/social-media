@@ -951,3 +951,137 @@ export type PosterSeriesHtmlSavePayload = {
   height: number
   content_refs: Array<{ asset_id: string; target: string }>
 }
+
+// ---------- Video review ----------
+
+export type VideoReviewBatchStatus = 'open' | 'approved' | 'archived'
+export type VideoReviewScope = 'this_video' | 'long_term_rule'
+export type VideoReviewFeedbackStatus = 'open' | 'resolved' | 'wontfix'
+
+export type VideoReviewBatchSummary = {
+  id: string
+  slug: string
+  title: string
+  description: string
+  status: VideoReviewBatchStatus
+  item_count: number
+  version_count: number
+  open_feedback_count: number
+  total_feedback_count: number
+  long_term_rule_count: number
+  created_at: string | null
+  updated_at: string | null
+}
+
+export type VideoReviewVersion = {
+  id: string
+  batch_id: string
+  item_id: string
+  version: number
+  label: string
+  object_key: string
+  video_url: string
+  no_bgm_object_key: string | null
+  no_bgm_url: string | null
+  size_bytes: number
+  duration_sec: number | null
+  width: number | null
+  height: number | null
+  sha256: string
+  change_note: string
+  script_snapshot: string
+  storyboard_snapshot: string
+  qa_snapshot: Record<string, unknown> | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export type VideoReviewItem = {
+  item_id: string
+  order: number
+  title: string
+  subtitle: string
+  platform: string
+  template_tag: string
+  script_text: string
+  storyboard_text: string
+  qa_summary: Record<string, unknown> | null
+  current_version_id: string | null
+  versions: VideoReviewVersion[]
+  open_feedback_count: number
+  long_term_rule_count: number
+}
+
+export type VideoReviewFeedback = {
+  id: string
+  batch_id: string
+  item_id: string
+  version_id: string
+  version: number
+  timestamp_sec: number
+  end_sec: number | null
+  author_name: string
+  category_tags: string[]
+  scope: VideoReviewScope
+  comment: string
+  status: VideoReviewFeedbackStatus
+  created_at: string | null
+  updated_at: string | null
+}
+
+export type VideoReviewBatchDetail = VideoReviewBatchSummary & {
+  items: VideoReviewItem[]
+  feedback: VideoReviewFeedback[]
+}
+
+export type VideoReviewBatchesResponse = {
+  items: VideoReviewBatchSummary[]
+  merchant_long_term_rule_count: number
+}
+
+export type VideoReviewExport = {
+  schema_version: string
+  exported_at: string
+  merchant_id: string
+  batch: {
+    id: string
+    slug: string
+    title: string
+    description: string
+    status: VideoReviewBatchStatus
+  }
+  stats: {
+    item_count: number
+    version_count: number
+    total_feedback_count: number
+    open_feedback_count: number
+    resolved_feedback_count: number
+    long_term_rule_count: number
+  }
+  long_term_rules: Array<
+    VideoReviewFeedback & {
+      batch_slug: string
+      batch_title: string
+      item_title: string
+    }
+  >
+  items: Array<
+    Omit<VideoReviewItem, 'open_feedback_count' | 'long_term_rule_count'> & {
+      feedback: VideoReviewFeedback[]
+    }
+  >
+}
+
+export type VideoReviewRulesExport = {
+  schema_version: string
+  exported_at: string
+  merchant_id: string
+  total_rules: number
+  long_term_rules: Array<
+    VideoReviewFeedback & {
+      batch_slug: string
+      batch_title: string
+      item_title: string
+    }
+  >
+}

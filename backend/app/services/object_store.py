@@ -5,7 +5,7 @@ import os
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from qcloud_cos import CosConfig, CosS3Client, CosServiceError
 
@@ -21,6 +21,13 @@ class ObjectStoreError(Exception):
 
 class ObjectStore(Protocol):
     def put_bytes(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None: ...
+
+    def put_file(
+        self,
+        key: str,
+        file_path: Path,
+        content_type: str = "application/octet-stream",
+    ) -> dict[str, Any]: ...
 
     def get_bytes(self, key: str) -> bytes: ...
 
@@ -77,6 +84,25 @@ class CosObjectStore:
             )
         except Exception as exc:  # noqa: BLE001 - local mirror keeps uploads usable
             logger.warning("COS upload failed; using local mirror for %s: %s", key, exc)
+
+    def put_file(
+        self,
+        key: str,
+        file_path: Path,
+        content_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        info = self.cache.put_file(key, file_path, content_type)
+        try:
+            with file_path.open("rb") as handle:
+                self.client.put_object(
+                    Bucket=self.settings.cos_bucket,
+                    Body=handle,
+                    Key=key,
+                    ContentType=content_type,
+                )
+        except Exception as exc:  # noqa: BLE001 - local mirror keeps uploads usable
+            logger.warning("COS file upload failed; using local mirror for %s: %s", key, exc)
+        return info
 
     def get_bytes(self, key: str) -> bytes:
         if self.cache.exists(key):
@@ -199,6 +225,30 @@ class LocalObjectStore:
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
+
+    def put_file(
+        self,
+        key: str,
+        file_path: Path,
+        content_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        del content_type
+        path = self._path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".tmp-{uuid.uuid4().hex}"
+        size = 0
+        try:
+            with file_path.open("rb") as src, tmp.open("wb") as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    size += len(chunk)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return {"key": key, "url": None, "size": size}
 
     def get_bytes(self, key: str) -> bytes:
         path = self._path(key)

@@ -2,7 +2,7 @@ import type { ReactElement } from 'react'
 
 import MerchantSwitcher from './MerchantSwitcher'
 
-export type AppView = 'whole' | 'poster-edit' | 'tasks' | 'assets' | 'brands' | 'agent-tests' | 'material-filters' | 'media-migration'
+export type AppView = 'whole' | 'poster-edit' | 'video-review' | 'tasks' | 'assets' | 'brands' | 'agent-tests' | 'material-filters' | 'media-migration'
 
 type Props = {
   view: AppView
@@ -77,6 +77,15 @@ function MigrationIcon() {
   )
 }
 
+function VideoReviewIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="2.6" y="4.2" width="14.8" height="11.6" rx="2.2" />
+      <path d="M8.6 7.4l4.6 2.6-4.6 2.6z" />
+    </svg>
+  )
+}
+
 const NAV_ITEMS: Array<{
   key: AppView
   label: string
@@ -101,6 +110,12 @@ const NAV_ITEMS: Array<{
       hint: '参考图与文字修改',
       icon: WholeImageIcon,
     },
+  {
+    key: 'video-review',
+    label: '视频审片',
+    hint: '打点反馈与版本对比',
+    icon: VideoReviewIcon,
+  },
   {
     key: 'material-filters',
     label: '素材筛选',
