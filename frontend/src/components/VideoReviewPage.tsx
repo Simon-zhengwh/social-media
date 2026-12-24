@@ -18,49 +18,37 @@ import type {
   VideoReviewItem,
   VideoReviewScope,
   VideoReviewVersion,
+  VideoReviewViewer,
 } from '../types'
 import ConfirmDialog from './ConfirmDialog'
+import VideoReviewTimeline, { type TimeRange } from './VideoReviewTimeline'
+import {
+  clampTime,
+  formatTime,
+  formatTimeRange,
+  isRangeFeedback,
+  roundTenth,
+} from './videoReviewUtils'
 import './VideoReviewPage.css'
 
 type Props = {
   merchantId: string
+  onOpenMenu?: () => void
 }
 
-type FeedbackFilter = 'all' | 'current_version' | 'long_term_rule' | 'open'
-type RightTab = 'feedback' | 'script'
+type FeedbackFilter = 'all' | 'open'
 
 const AUTHOR_STORAGE_KEY = 'social-media:video-review:author'
+const PLAYBACK_RATES = [0.5, 1, 1.5] as const
 const CATEGORY_TAGS = [
   '字幕/配色',
   '运镜/节奏',
-  '人脸/合规',
   '画面/选片',
+  '人脸/合规',
   '文案/事实',
   'BGM/声音',
-  '👍 亮点保留',
+  '亮点保留',
 ]
-
-function formatTime(seconds: number | null | undefined): string {
-  const safe = Math.max(0, Number(seconds ?? 0))
-  const totalTenths = Math.round(safe * 10)
-  const mins = Math.floor(totalTenths / 600)
-  const secs = Math.floor((totalTenths % 600) / 10)
-  const tenths = totalTenths % 10
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`
-}
-
-function formatDurationShort(seconds: number | null | undefined): string {
-  if (!seconds || !Number.isFinite(seconds)) return '--:--'
-  const total = Math.round(seconds)
-  const mins = Math.floor(total / 60)
-  const secs = total % 60
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
-}
-
-function formatSizeMB(bytes: number): string {
-  if (!bytes || bytes <= 0) return ''
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
 
 function formatError(reason: unknown): string {
   if (reason instanceof ApiError) return reason.message
@@ -80,26 +68,6 @@ function syncUrlParams(batchSlug: string, itemId: string) {
   if (itemId) url.searchParams.set('item', itemId)
   else url.searchParams.delete('item')
   window.history.replaceState({}, '', url)
-}
-
-function QaSummaryView({ data }: { data: Record<string, unknown> | null | undefined }) {
-  if (!data || typeof data !== 'object' || Object.keys(data).length === 0) {
-    return <p className="vr-empty-note">暂无 QA 数据</p>
-  }
-  return (
-    <dl className="vr-qa-grid">
-      {Object.entries(data).map(([key, value]) => (
-        <div key={key} className="vr-qa-row">
-          <dt>{key}</dt>
-          <dd>
-            {typeof value === 'object' && value !== null
-              ? JSON.stringify(value)
-              : String(value)}
-          </dd>
-        </div>
-      ))}
-    </dl>
-  )
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -127,9 +95,163 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export default function VideoReviewPage({ merchantId }: Props) {
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
+function MenuIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" />
+    </svg>
+  )
+}
+
+function ChevronLeftIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M12.5 5L7.5 10l5 5" />
+    </svg>
+  )
+}
+
+function ChevronRightIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M7.5 5l5 5-5 5" />
+    </svg>
+  )
+}
+
+function LinkIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M8.5 11.5l3-3M7 13l-1 1a2.5 2.5 0 01-3.5-3.5l2-2A2.5 2.5 0 018 8.5M13 7l1-1a2.5 2.5 0 013.5 3.5l-2 2A2.5 2.5 0 0112 11.5" />
+    </svg>
+  )
+}
+
+function DownloadIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M10 3.5v9M6.5 9.5L10 13l3.5-3.5M4 15.5h12" />
+    </svg>
+  )
+}
+
+function MoreIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <circle cx="4.5" cy="10" r="1.4" />
+      <circle cx="10" cy="10" r="1.4" />
+      <circle cx="15.5" cy="10" r="1.4" />
+    </svg>
+  )
+}
+
+function PlayIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path className="is-fill" d="M6 4.2l10 5.8-10 5.8V4.2z" />
+    </svg>
+  )
+}
+
+function PauseIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <rect className="is-fill" x="5.2" y="4" width="3.4" height="12" rx="1" />
+      <rect className="is-fill" x="11.4" y="4" width="3.4" height="12" rx="1" />
+    </svg>
+  )
+}
+
+function VolumeOnIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M4 8h3l4-3.2v10.4L7 12H4z" />
+      <path d="M13.5 7.5a3.5 3.5 0 010 5M15.6 5.5a6.5 6.5 0 010 9" />
+    </svg>
+  )
+}
+
+function VolumeOffIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M4 8h3l4-3.2v10.4L7 12H4z" />
+      <path d="M13.5 8l4 4M17.5 8l-4 4" />
+    </svg>
+  )
+}
+
+function FullscreenIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4" />
+    </svg>
+  )
+}
+
+function RangeIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M6.5 5H4.2v10h2.3M13.5 5h2.3v10h-2.3M6.5 10h7" />
+    </svg>
+  )
+}
+
+function LoopIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M14.5 6.5H7.2a3.2 3.2 0 000 6.4h1.2M5.5 13.5h7.3a3.2 3.2 0 000-6.4h-1.2" />
+      <path d="M12.5 4.5l2 2-2 2M7.5 15.5l-2-2 2-2" />
+    </svg>
+  )
+}
+
+function SendIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M3.2 10l13.6-6.2-3.4 12.4-3.3-4.6L3.2 10z" />
+    </svg>
+  )
+}
+
+function CheckIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M4.5 10.5l3.7 3.7 7.3-7.7" />
+    </svg>
+  )
+}
+
+function TrashIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M4.5 6h11M8 6V4.2h4V6M6.2 6l.8 9.8h6l.8-9.8" />
+    </svg>
+  )
+}
+
+function PinIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M12.2 3.6l4.2 4.2-2.2 2.2-1.8-.3-3.2 3.2.5 1.8-1.4 1.4-2.8-2.8-2.4 2.4M6.7 13.3l-2.8-2.8 1.4-1.4 1.8.5 3.2-3.2-.3-1.8 2.2-1" />
+    </svg>
+  )
+}
+
+export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const [batches, setBatches] = useState<VideoReviewBatchSummary[]>([])
   const [merchantRuleCount, setMerchantRuleCount] = useState(0)
+  const [viewer, setViewer] = useState<VideoReviewViewer>({
+    authenticated: false,
+    user_id: 'anonymous',
+    user_name: '',
+    login_url: 'https://am.connexup-uat.net/',
+  })
   const [activeBatchSlug, setActiveBatchSlug] = useState(() => readQueryParam('batch'))
   const [batchDetail, setBatchDetail] = useState<VideoReviewBatchDetail | null>(null)
   const [activeItemId, setActiveItemId] = useState(() => readQueryParam('item'))
@@ -141,27 +263,40 @@ export default function VideoReviewPage({ merchantId }: Props) {
   const [error, setError] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
 
-  const [rightTab, setRightTab] = useState<RightTab>('feedback')
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreRef = useRef<HTMLDivElement>(null)
   const [feedbackFilter, setFeedbackFilter] = useState<FeedbackFilter>('all')
 
   // Player state
+  const stageRef = useRef<HTMLDivElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const commentRef = useRef<HTMLTextAreaElement>(null)
   const pendingSeekRef = useRef<{ time: number; resume: boolean } | null>(null)
+  const [isPlaying, setIsPlaying] = useState(false)
+  const [isMuted, setIsMuted] = useState(false)
+  const [playbackRate, setPlaybackRate] = useState<(typeof PLAYBACK_RATES)[number]>(1)
   const [currentTime, setCurrentTime] = useState(0)
   const [mediaDuration, setMediaDuration] = useState(0)
+  const [pulseState, setPulseState] = useState<'play' | 'pause' | null>(null)
+  const pulseTimerRef = useRef<number | null>(null)
+
+  // Timeline selection & highlighting
+  const [pinnedTime, setPinnedTime] = useState(0)
+  const [selectedRange, setSelectedRange] = useState<TimeRange | null>(null)
+  const [loopRange, setLoopRange] = useState(false)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
-  const [hoveredPinId, setHoveredPinId] = useState<string | null>(null)
 
   // Composer state
-  const [pinnedTime, setPinnedTime] = useState(0)
-  const [authorName, setAuthorName] = useState(() => {
+  const [guestName, setGuestName] = useState(() => {
     try {
       return window.localStorage.getItem(AUTHOR_STORAGE_KEY) ?? ''
     } catch {
       return ''
     }
   })
+  const [identityOpen, setIdentityOpen] = useState(false)
+  const identityRef = useRef<HTMLDivElement>(null)
+  const [tagsExpanded, setTagsExpanded] = useState(false)
   const [selectedTags, setSelectedTags] = useState<string[]>([])
   const [scope, setScope] = useState<VideoReviewScope>('this_video')
   const [comment, setComment] = useState('')
@@ -169,13 +304,13 @@ export default function VideoReviewPage({ merchantId }: Props) {
   const [busyFeedbackId, setBusyFeedbackId] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<VideoReviewFeedback | null>(null)
 
-  // Export modal state
+  // Export modal
   const [exportOpen, setExportOpen] = useState(false)
   const [exportMode, setExportMode] = useState<'batch' | 'rules'>('batch')
   const [exportJson, setExportJson] = useState('')
   const [exportLoading, setExportLoading] = useState(false)
 
-  // Upload modal state
+  // Upload modal
   const [uploadOpen, setUploadOpen] = useState(false)
   const [uploadItemId, setUploadItemId] = useState('')
   const [uploadFile, setUploadFile] = useState<File | null>(null)
@@ -189,19 +324,41 @@ export default function VideoReviewPage({ merchantId }: Props) {
 
   useEffect(() => {
     if (!toast) return
-    const timer = window.setTimeout(() => setToast(null), 2600)
+    const timer = window.setTimeout(() => setToast(null), 2400)
     return () => window.clearTimeout(timer)
   }, [toast])
 
   useEffect(() => {
     try {
-      if (authorName.trim()) {
-        window.localStorage.setItem(AUTHOR_STORAGE_KEY, authorName.trim())
+      if (guestName.trim()) {
+        window.localStorage.setItem(AUTHOR_STORAGE_KEY, guestName.trim())
       }
     } catch {
-      // Ignore storage quota / private mode failures.
+      // Ignore storage errors in private mode.
     }
-  }, [authorName])
+  }, [guestName])
+
+  useEffect(() => {
+    const handleOutside = (event: MouseEvent) => {
+      if (moreOpen && moreRef.current && !moreRef.current.contains(event.target as Node)) {
+        setMoreOpen(false)
+      }
+      if (identityOpen && identityRef.current && !identityRef.current.contains(event.target as Node)) {
+        setIdentityOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleOutside)
+    return () => document.removeEventListener('mousedown', handleOutside)
+  }, [moreOpen, identityOpen])
+
+  useEffect(() => {
+    if (!selectedRange) setLoopRange(false)
+  }, [selectedRange])
+
+  useEffect(() => {
+    const el = videoRef.current
+    if (el) el.playbackRate = playbackRate
+  }, [playbackRate])
 
   const loadBatches = useCallback(async (preferredSlug?: string) => {
     setLoadingList(true)
@@ -209,6 +366,7 @@ export default function VideoReviewPage({ merchantId }: Props) {
       const data = await listVideoReviewBatches()
       setBatches(data.items)
       setMerchantRuleCount(data.merchant_long_term_rule_count)
+      if (data.viewer) setViewer(data.viewer)
       setError(null)
       const requested = preferredSlug ?? readQueryParam('batch')
       const matched = data.items.find((row) => row.slug === requested || row.id === requested)
@@ -230,6 +388,7 @@ export default function VideoReviewPage({ merchantId }: Props) {
     try {
       const detail = await getVideoReviewBatch(slug)
       setBatchDetail(detail)
+      if (detail.viewer) setViewer(detail.viewer)
       setError(null)
       const targetItemId = preferredItemId ?? readQueryParam('item')
       const matchedItem =
@@ -268,6 +427,16 @@ export default function VideoReviewPage({ merchantId }: Props) {
     return batchDetail.items.find((item) => item.item_id === activeItemId) ?? batchDetail.items[0] ?? null
   }, [batchDetail, activeItemId])
 
+  const activeItemIndex = useMemo(() => {
+    if (!batchDetail || !activeItem) return -1
+    return batchDetail.items.findIndex((item) => item.item_id === activeItem.item_id)
+  }, [batchDetail, activeItem])
+
+  const sortedVersions = useMemo(() => {
+    if (!activeItem) return []
+    return [...activeItem.versions].sort((a, b) => a.version - b.version)
+  }, [activeItem])
+
   const activeVersion: VideoReviewVersion | null = useMemo(() => {
     if (!activeItem) return null
     return (
@@ -287,31 +456,107 @@ export default function VideoReviewPage({ merchantId }: Props) {
     if (!batchDetail || !activeItem) return []
     return batchDetail.feedback
       .filter((fb) => fb.item_id === activeItem.item_id)
-      .sort((a, b) => a.timestamp_sec - b.timestamp_sec)
+      .sort((a, b) => a.timestamp_sec - b.timestamp_sec || (a.created_at ?? '').localeCompare(b.created_at ?? ''))
   }, [batchDetail, activeItem])
 
+  const openFeedbackCount = useMemo(
+    () => itemFeedback.filter((fb) => fb.status === 'open').length,
+    [itemFeedback],
+  )
+
   const filteredFeedback = useMemo(() => {
-    return itemFeedback.filter((fb) => {
-      if (feedbackFilter === 'current_version') return fb.version_id === activeVersion?.id
-      if (feedbackFilter === 'long_term_rule') return fb.scope === 'long_term_rule'
-      if (feedbackFilter === 'open') return fb.status === 'open'
-      return true
-    })
-  }, [itemFeedback, feedbackFilter, activeVersion])
+    if (feedbackFilter === 'open') {
+      return itemFeedback.filter((fb) => fb.status === 'open')
+    }
+    return itemFeedback
+  }, [itemFeedback, feedbackFilter])
 
   const playbackUrl = useMemo(() => {
     if (!activeVersion) return ''
-    if (useNoBgm && activeVersion.no_bgm_url) return activeVersion.no_bgm_url
-    return activeVersion.video_url
-  }, [activeVersion, useNoBgm])
+    const base = `/api/merchants/${encodeURIComponent(merchantId)}/video-review/versions/${encodeURIComponent(activeVersion.id)}/media`
+    if (useNoBgm && activeVersion.no_bgm_url) return `${base}?variant=no_bgm`
+    return base
+  }, [activeVersion, merchantId, useNoBgm])
+
+  const seekTo = useCallback(
+    (seconds: number, opts?: { autoPlay?: boolean; keepAnchor?: boolean }) => {
+      const clamped = effectiveDuration > 0 ? clampTime(seconds, effectiveDuration) : roundTenth(seconds)
+      const el = videoRef.current
+      if (el) {
+        const target = el.duration > 0 ? Math.min(clamped, Math.max(0, el.duration - 0.02)) : clamped
+        el.currentTime = target
+        setCurrentTime(target)
+        if (opts?.autoPlay) {
+          void el.play().catch(() => undefined)
+        }
+      } else {
+        setCurrentTime(clamped)
+      }
+      if (!opts?.keepAnchor) {
+        setPinnedTime(clamped)
+      }
+    },
+    [effectiveDuration],
+  )
+
+  const triggerPulse = useCallback((state: 'play' | 'pause') => {
+    if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current)
+    setPulseState(state)
+    pulseTimerRef.current = window.setTimeout(() => setPulseState(null), 520)
+  }, [])
+
+  const togglePlay = useCallback(() => {
+    const el = videoRef.current
+    if (!el || !playbackUrl) return
+    if (el.paused) {
+      if (selectedRange && loopRange && (el.currentTime < selectedRange.start || el.currentTime >= selectedRange.end)) {
+        el.currentTime = selectedRange.start
+      }
+      void el.play().catch(() => undefined)
+      triggerPulse('play')
+    } else {
+      el.pause()
+      triggerPulse('pause')
+    }
+  }, [playbackUrl, selectedRange, loopRange, triggerPulse])
+
+  // Keyboard shortcuts: Space = play/pause, Left/Right = ±0.5s
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (exportOpen || uploadOpen || confirmDelete) return
+      if (isEditableElement(event.target)) return
+      if (event.code === 'Space') {
+        event.preventDefault()
+        togglePlay()
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault()
+        const next = Math.max(0, currentTime - 0.5)
+        seekTo(next)
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault()
+        const next = effectiveDuration > 0 ? Math.min(effectiveDuration, currentTime + 0.5) : currentTime + 0.5
+        seekTo(next)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [exportOpen, uploadOpen, confirmDelete, togglePlay, currentTime, effectiveDuration, seekTo])
+
+  const resetPlayerForSwitch = (nextDuration = 0) => {
+    setIsPlaying(false)
+    setCurrentTime(0)
+    setPinnedTime(0)
+    setSelectedRange(null)
+    setLoopRange(false)
+    setHighlightedId(null)
+    setMediaDuration(nextDuration)
+  }
 
   const handleSelectBatch = (slug: string) => {
     if (slug === activeBatchSlug) return
     setActiveItemId('')
     setActiveVersionId('')
-    setCurrentTime(0)
-    setPinnedTime(0)
-    setMediaDuration(0)
+    resetPlayerForSwitch(0)
     setActiveBatchSlug(slug)
     syncUrlParams(slug, '')
   }
@@ -322,11 +567,15 @@ export default function VideoReviewPage({ merchantId }: Props) {
     const nextVer =
       item.versions.find((v) => v.id === item.current_version_id) ?? item.versions[0] ?? null
     setActiveVersionId(nextVer?.id ?? '')
-    setCurrentTime(0)
-    setPinnedTime(0)
-    setMediaDuration(nextVer?.duration_sec ?? 0)
-    setHighlightedId(null)
+    resetPlayerForSwitch(nextVer?.duration_sec ?? 0)
     if (batchDetail) syncUrlParams(batchDetail.slug, item.item_id)
+  }
+
+  const handleStepItem = (delta: number) => {
+    if (!batchDetail || batchDetail.items.length === 0) return
+    const total = batchDetail.items.length
+    const nextIndex = (activeItemIndex + delta + total) % total
+    handleSelectItem(batchDetail.items[nextIndex])
   }
 
   const handleSwitchVersion = (version: VideoReviewVersion) => {
@@ -351,11 +600,14 @@ export default function VideoReviewPage({ merchantId }: Props) {
       }
     }
     setUseNoBgm((prev) => !prev)
+    setMoreOpen(false)
   }
 
   const handleLoadedMetadata = () => {
     const el = videoRef.current
     if (!el) return
+    el.playbackRate = playbackRate
+    el.muted = isMuted
     if (Number.isFinite(el.duration) && el.duration > 0) {
       setMediaDuration(el.duration)
     }
@@ -371,46 +623,82 @@ export default function VideoReviewPage({ merchantId }: Props) {
     }
   }
 
-  const seekAndPlay = (seconds: number, feedbackId?: string) => {
-    const el = videoRef.current
-    if (el) {
-      const target = Math.max(0, seconds)
-      el.currentTime = target
-      setCurrentTime(target)
-      void el.play().catch(() => undefined)
+  const handleTimeUpdate = (event: React.SyntheticEvent<HTMLVideoElement>) => {
+    const el = event.currentTarget
+    const t = el.currentTime
+    if (selectedRange && loopRange && !el.paused && t >= selectedRange.end) {
+      el.currentTime = selectedRange.start
+      setCurrentTime(selectedRange.start)
+      return
     }
-    if (feedbackId) {
-      setHighlightedId(feedbackId)
-      setRightTab('feedback')
-      window.setTimeout(() => {
-        const node = document.getElementById(`vr-fb-${feedbackId}`)
-        node?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-      }, 40)
-    }
+    setCurrentTime(t)
   }
 
-  const handleCaptureTimestamp = () => {
-    const el = videoRef.current
-    let sec = currentTime
-    if (el) {
-      el.pause()
-      if (Number.isFinite(el.currentTime)) sec = el.currentTime
+  const handleToggleRangeMode = () => {
+    if (selectedRange) {
+      setSelectedRange(null)
+      setLoopRange(false)
+      setPinnedTime(roundTenth(currentTime))
+      return
     }
-    const rounded = Math.round(Math.max(0, sec) * 10) / 10
-    setPinnedTime(rounded)
-    setCurrentTime(rounded)
-    setRightTab('feedback')
+    if (effectiveDuration <= 0) return
+    const dur = roundTenth(effectiveDuration)
+    const span = Math.min(2.0, Math.max(0.4, dur))
+    let start = roundTenth(currentTime)
+    if (start + span > dur) {
+      start = roundTenth(Math.max(0, dur - span))
+    }
+    const end = clampTime(start + span, dur)
+    setSelectedRange({ start, end })
+    setPinnedTime(start)
+  }
+
+  const handleFeedbackClick = (fb: VideoReviewFeedback) => {
+    if (isRangeFeedback(fb)) {
+      const start = roundTenth(fb.timestamp_sec)
+      const end = roundTenth(fb.end_sec ?? fb.timestamp_sec)
+      setSelectedRange({ start, end })
+      setPinnedTime(start)
+      seekTo(start, { autoPlay: true, keepAnchor: true })
+    } else {
+      setSelectedRange(null)
+      setPinnedTime(roundTenth(fb.timestamp_sec))
+      seekTo(fb.timestamp_sec, { autoPlay: true, keepAnchor: true })
+    }
+    setHighlightedId(fb.id)
     window.setTimeout(() => {
-      commentRef.current?.focus()
-      commentRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      const node = document.getElementById(`vr-fb-${fb.id}`)
+      node?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     }, 30)
   }
 
-  const handleAdjustPin = (delta: number) => {
-    setPinnedTime((prev) => {
-      const next = Math.max(0, Math.round((prev + delta) * 10) / 10)
-      return effectiveDuration > 0 ? Math.min(next, Math.round(effectiveDuration * 10) / 10) : next
-    })
+  const handleToggleMute = () => {
+    const next = !isMuted
+    setIsMuted(next)
+    if (videoRef.current) videoRef.current.muted = next
+  }
+
+  const handleCycleRate = () => {
+    const idx = PLAYBACK_RATES.indexOf(playbackRate)
+    const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length]
+    setPlaybackRate(next)
+    if (videoRef.current) videoRef.current.playbackRate = next
+  }
+
+  const handleFullscreen = () => {
+    const container = stageRef.current
+    const video = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined)
+      return
+    }
+    if (container?.requestFullscreen) {
+      void container.requestFullscreen().catch(() => {
+        video?.webkitEnterFullscreen?.()
+      })
+    } else {
+      video?.webkitEnterFullscreen?.()
+    }
   }
 
   const toggleTag = (tag: string) => {
@@ -426,30 +714,34 @@ export default function VideoReviewPage({ merchantId }: Props) {
     if (batchDetail?.slug) url.searchParams.set('batch', batchDetail.slug)
     if (activeItem?.item_id) url.searchParams.set('item', activeItem.item_id)
     const ok = await copyText(url.toString())
-    showToast(ok ? '已复制审片链接，可直接发群' : '复制失败，请手动复制地址栏')
+    showToast(ok ? '已复制审片链接' : '复制失败，请手动复制地址栏')
   }
 
-  const loadExportData = useCallback(async (mode: 'batch' | 'rules') => {
-    setExportMode(mode)
-    setExportLoading(true)
-    try {
-      if (mode === 'rules') {
-        const data = await exportVideoReviewRules()
-        setExportJson(JSON.stringify(data, null, 2))
-      } else if (batchDetail) {
-        const data = await exportVideoReviewBatch(batchDetail.slug)
-        setExportJson(JSON.stringify(data, null, 2))
+  const loadExportData = useCallback(
+    async (mode: 'batch' | 'rules') => {
+      setExportMode(mode)
+      setExportLoading(true)
+      try {
+        if (mode === 'rules') {
+          const data = await exportVideoReviewRules()
+          setExportJson(JSON.stringify(data, null, 2))
+        } else if (batchDetail) {
+          const data = await exportVideoReviewBatch(batchDetail.slug)
+          setExportJson(JSON.stringify(data, null, 2))
+        }
+      } catch (reason) {
+        showToast(formatError(reason))
+      } finally {
+        setExportLoading(false)
       }
-    } catch (reason) {
-      showToast(formatError(reason))
-    } finally {
-      setExportLoading(false)
-    }
-  }, [batchDetail, showToast])
+    },
+    [batchDetail, showToast],
+  )
 
-  const handleOpenExport = () => {
+  const handleOpenExport = (mode: 'batch' | 'rules' = 'batch') => {
+    setMoreOpen(false)
     setExportOpen(true)
-    void loadExportData('batch')
+    void loadExportData(mode)
   }
 
   const handleDownloadJson = () => {
@@ -469,37 +761,52 @@ export default function VideoReviewPage({ merchantId }: Props) {
     showToast(`已下载 ${filename}`)
   }
 
-  const handleSubmitFeedback = async (event: React.FormEvent) => {
-    event.preventDefault()
+  const refreshAfterMutation = async (itemId?: string) => {
+    if (!batchDetail) return
+    await loadBatchDetail(batchDetail.slug, itemId ?? activeItem?.item_id)
+    const list = await listVideoReviewBatches()
+    setBatches(list.items)
+    setMerchantRuleCount(list.merchant_long_term_rule_count)
+    if (list.viewer) setViewer(list.viewer)
+  }
+
+  const handleSubmitFeedback = async (event?: React.FormEvent) => {
+    event?.preventDefault()
     if (!batchDetail || !activeItem) return
-    const trimmedAuthor = authorName.trim()
     const trimmedComment = comment.trim()
-    if (!trimmedAuthor) {
-      showToast('请先填写你的昵称')
-      return
-    }
     if (!trimmedComment) {
-      showToast('请填写审片意见')
+      showToast('请输入修改意见')
       return
     }
+    const trimmedGuest = guestName.trim()
+    if (!viewer.authenticated && !trimmedGuest) {
+      setIdentityOpen(true)
+      showToast('请先填写你的昵称，或去 AM 登录')
+      return
+    }
+    const startSec = selectedRange ? roundTenth(selectedRange.start) : roundTenth(pinnedTime)
+    const endSec = selectedRange && selectedRange.end > selectedRange.start ? roundTenth(selectedRange.end) : null
     setSubmitting(true)
     try {
       const created = await createVideoReviewFeedback(batchDetail.slug, activeItem.item_id, {
         version_id: activeVersion?.id,
-        timestamp_sec: pinnedTime,
-        author_name: trimmedAuthor,
+        timestamp_sec: startSec,
+        end_sec: endSec,
+        ...(viewer.authenticated ? {} : { author_name: trimmedGuest }),
         category_tags: selectedTags,
         scope,
         comment: trimmedComment,
       })
       setComment('')
       setSelectedTags([])
+      setTagsExpanded(false)
       setHighlightedId(created.id)
-      showToast(scope === 'long_term_rule' ? '已记录为长期规则' : '已提交打点意见')
-      await loadBatchDetail(batchDetail.slug, activeItem.item_id)
-      const list = await listVideoReviewBatches()
-      setBatches(list.items)
-      setMerchantRuleCount(list.merchant_long_term_rule_count)
+      showToast(endSec != null ? '已添加区间意见' : '已添加打点意见')
+      await refreshAfterMutation(activeItem.item_id)
+      window.setTimeout(() => {
+        const node = document.getElementById(`vr-fb-${created.id}`)
+        node?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      }, 60)
     } catch (reason) {
       showToast(formatError(reason))
     } finally {
@@ -511,12 +818,10 @@ export default function VideoReviewPage({ merchantId }: Props) {
     if (!batchDetail) return
     setBusyFeedbackId(fb.id)
     try {
-      const nextStatus = fb.status === 'resolved' ? 'open' : 'resolved'
-      await updateVideoReviewFeedback(fb.id, { status: nextStatus })
-      await loadBatchDetail(batchDetail.slug, activeItem?.item_id)
-      const list = await listVideoReviewBatches()
-      setBatches(list.items)
-      setMerchantRuleCount(list.merchant_long_term_rule_count)
+      await updateVideoReviewFeedback(fb.id, {
+        status: fb.status === 'resolved' ? 'open' : 'resolved',
+      })
+      await refreshAfterMutation()
     } catch (reason) {
       showToast(formatError(reason))
     } finally {
@@ -529,12 +834,10 @@ export default function VideoReviewPage({ merchantId }: Props) {
     setBusyFeedbackId(confirmDelete.id)
     try {
       await deleteVideoReviewFeedback(confirmDelete.id)
+      if (highlightedId === confirmDelete.id) setHighlightedId(null)
       setConfirmDelete(null)
       showToast('已删除意见')
-      await loadBatchDetail(batchDetail.slug, activeItem?.item_id)
-      const list = await listVideoReviewBatches()
-      setBatches(list.items)
-      setMerchantRuleCount(list.merchant_long_term_rule_count)
+      await refreshAfterMutation()
     } catch (reason) {
       showToast(formatError(reason))
     } finally {
@@ -543,6 +846,7 @@ export default function VideoReviewPage({ merchantId }: Props) {
   }
 
   const handleOpenUpload = () => {
+    setMoreOpen(false)
     setUploadItemId(activeItem?.item_id ?? '')
     setUploadFile(null)
     setUploadLabel('')
@@ -553,7 +857,7 @@ export default function VideoReviewPage({ merchantId }: Props) {
   const handleSubmitUpload = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!batchDetail || !uploadItemId || !uploadFile) {
-      showToast('请选择视频条目和 MP4 文件')
+      showToast('请选择视频条目和视频文件')
       return
     }
     setUploading(true)
@@ -565,10 +869,8 @@ export default function VideoReviewPage({ merchantId }: Props) {
       const uploaded = await uploadVideoReviewVersion(batchDetail.slug, uploadItemId, formData)
       setUploadOpen(false)
       showToast(`已上传 ${uploaded.label}`)
-      await loadBatchDetail(batchDetail.slug, uploadItemId)
+      await refreshAfterMutation(uploadItemId)
       setActiveVersionId(uploaded.id)
-      const list = await listVideoReviewBatches()
-      setBatches(list.items)
     } catch (reason) {
       showToast(formatError(reason))
     } finally {
@@ -576,440 +878,445 @@ export default function VideoReviewPage({ merchantId }: Props) {
     }
   }
 
-  const sortedVersions = useMemo(() => {
-    if (!activeItem) return []
-    return [...activeItem.versions].sort((a, b) => a.version - b.version)
-  }, [activeItem])
+  const anchorLabel = selectedRange
+    ? formatTimeRange(selectedRange.start, selectedRange.end)
+    : formatTime(pinnedTime)
+
+  const composerPlaceholder = selectedRange
+    ? `在 ${formatTimeRange(selectedRange.start, selectedRange.end)} 写意见，Enter 发送…`
+    : `在 ${formatTime(pinnedTime)} 写意见，Enter 发送（在轨道按住拖拽可选区间）…`
+
+  const avatarLetter = viewer.authenticated
+    ? (viewer.user_name.trim()[0] ?? '我').toUpperCase()
+    : (guestName.trim()[0] ?? '?').toUpperCase()
 
   if (loadingList) {
-    return <div className="vr-state">正在加载视频审片批次…</div>
+    return (
+      <div className="vr-shell">
+        <div className="vr-state">正在加载视频审片…</div>
+      </div>
+    )
   }
 
   if (error && !batchDetail) {
     return (
-      <div className="vr-state is-error">
-        <strong>加载失败</strong>
-        <p>{error}</p>
-        <button type="button" className="vr-btn" onClick={() => void loadBatches()}>
-          重试
-        </button>
+      <div className="vr-shell">
+        <div className="vr-state is-error">
+          <strong>加载失败</strong>
+          <p>{error}</p>
+          <button type="button" className="vr-btn" onClick={() => void loadBatches()}>
+            重试
+          </button>
+        </div>
       </div>
     )
   }
 
   return (
-    <section className="vr-page" aria-label="视频审片工作台">
+    <section className="vr-shell" aria-label="视频审片工作台">
       <header className="vr-topbar">
-        <div className="vr-title-group">
-          <h1>视频审片</h1>
-          {batchDetail ? (
-            <div className="vr-summary-badges">
-              <span>{batchDetail.item_count} 条成片</span>
-              <span>{batchDetail.open_feedback_count} 待处理</span>
-              <span className="is-rule">{merchantRuleCount} 长期规则</span>
+        <div className="vr-topbar-left">
+          {onOpenMenu ? (
+            <button
+              type="button"
+              className="vr-icon-btn"
+              aria-label="打开导航菜单"
+              title="切换页面或商户"
+              onClick={onOpenMenu}
+            >
+              <MenuIcon />
+            </button>
+          ) : null}
+
+          <select
+            className="vr-select is-batch"
+            aria-label="选择审片批次"
+            value={activeBatchSlug}
+            onChange={(event) => handleSelectBatch(event.target.value)}
+          >
+            {batches.map((row) => (
+              <option key={row.id} value={row.slug}>
+                {row.title} ({row.item_count})
+              </option>
+            ))}
+          </select>
+
+          {batchDetail && batchDetail.items.length > 0 ? (
+            <div className="vr-item-switcher">
+              <button
+                type="button"
+                className="vr-step-btn"
+                aria-label="上一条视频"
+                disabled={batchDetail.items.length <= 1}
+                onClick={() => handleStepItem(-1)}
+              >
+                <ChevronLeftIcon />
+              </button>
+              <select
+                className="vr-select is-item"
+                aria-label="选择视频"
+                value={activeItem?.item_id ?? ''}
+                onChange={(event) => {
+                  const found = batchDetail.items.find((i) => i.item_id === event.target.value)
+                  if (found) handleSelectItem(found)
+                }}
+              >
+                {batchDetail.items.map((item, idx) => (
+                  <option key={item.item_id} value={item.item_id}>
+                    {String(idx + 1).padStart(2, '0')}/{String(batchDetail.items.length).padStart(2, '0')} · {item.title}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="vr-step-btn"
+                aria-label="下一条视频"
+                disabled={batchDetail.items.length <= 1}
+                onClick={() => handleStepItem(1)}
+              >
+                <ChevronRightIcon />
+              </button>
+            </div>
+          ) : null}
+
+          {sortedVersions.length >= 2 ? (
+            <div className="vr-ver-segmented" role="group" aria-label="版本切换">
+              {sortedVersions.map((ver) => (
+                <button
+                  key={ver.id}
+                  type="button"
+                  className={ver.id === activeVersion?.id ? 'is-active' : ''}
+                  onClick={() => handleSwitchVersion(ver)}
+                >
+                  v{ver.version}
+                </button>
+              ))}
             </div>
           ) : null}
         </div>
-        <div className="vr-top-actions">
-          <button type="button" className="vr-btn" onClick={() => void handleCopyShareLink()}>
-            复制审片链接
+
+        <div className="vr-topbar-right">
+          <button
+            type="button"
+            className="vr-top-btn"
+            onClick={() => void handleCopyShareLink()}
+            title="复制审片链接"
+          >
+            <LinkIcon />
+            <span>复制链接</span>
           </button>
           <button
             type="button"
-            className="vr-btn"
-            onClick={handleOpenExport}
+            className="vr-top-btn is-hide-mobile"
+            onClick={() => handleOpenExport('batch')}
             disabled={!batchDetail}
           >
-            导出 AI JSON
+            <DownloadIcon />
+            <span>导出 JSON</span>
           </button>
-          <button
-            type="button"
-            className="vr-btn is-primary"
-            onClick={handleOpenUpload}
-            disabled={!batchDetail || batchDetail.items.length === 0}
-          >
-            + 上传新版本
-          </button>
+          <div className="vr-more-wrap" ref={moreRef}>
+            <button
+              type="button"
+              className="vr-icon-btn"
+              aria-label="更多操作"
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((prev) => !prev)}
+            >
+              <MoreIcon />
+            </button>
+            {moreOpen ? (
+              <div className="vr-popover" role="menu">
+                {batches.length > 1 ? (
+                  <div className="vr-popover-batch">
+                    <span>切换批次</span>
+                    <select
+                      aria-label="切换审片批次"
+                      value={activeBatchSlug}
+                      onChange={(event) => {
+                        handleSelectBatch(event.target.value)
+                        setMoreOpen(false)
+                      }}
+                    >
+                      {batches.map((row) => (
+                        <option key={row.id} value={row.slug}>
+                          {row.title} ({row.item_count})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : null}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={handleOpenUpload}
+                  disabled={!batchDetail || batchDetail.items.length === 0}
+                >
+                  上传新版本
+                </button>
+                {activeVersion?.no_bgm_url ? (
+                  <>
+                    <button type="button" role="menuitem" onClick={handleToggleNoBgm}>
+                      {useNoBgm ? '切回原声母版' : '试听无 BGM 版'}
+                    </button>
+                    <a
+                      role="menuitem"
+                      href={activeVersion.no_bgm_url}
+                      download
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={() => setMoreOpen(false)}
+                    >
+                      下载无 BGM 母版
+                    </a>
+                  </>
+                ) : null}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleOpenExport('batch')}
+                  disabled={!batchDetail}
+                >
+                  导出本批 JSON
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleOpenExport('rules')}
+                >
+                  导出长期规则 ({merchantRuleCount})
+                </button>
+              </div>
+            ) : null}
+          </div>
         </div>
       </header>
-
-      <div className="vr-batch-strip" role="tablist" aria-label="审片批次">
-        {batches.map((row) => (
-          <button
-            key={row.id}
-            type="button"
-            role="tab"
-            aria-selected={row.slug === activeBatchSlug}
-            className={`vr-batch-pill${row.slug === activeBatchSlug ? ' is-active' : ''}`}
-            onClick={() => handleSelectBatch(row.slug)}
-          >
-            <span className="vr-batch-name">{row.title}</span>
-            <span className="vr-batch-meta">
-              {row.item_count}片
-              {row.open_feedback_count > 0 ? ` · ${row.open_feedback_count}待改` : ''}
-            </span>
-          </button>
-        ))}
-      </div>
 
       {!batchDetail || batchDetail.items.length === 0 ? (
         <div className="vr-state">
           <strong>当前批次暂无视频</strong>
         </div>
       ) : (
-        <div className="vr-workspace">
-          <aside className="vr-item-rail" aria-label="视频列表">
-            {batchDetail.items.map((item) => {
-              const isSelected = item.item_id === activeItem?.item_id
-              const latest = item.versions[0]
-              const verText =
-                item.versions.length > 1
-                  ? `v1–v${item.versions[0].version}`
-                  : latest
-                    ? `v${latest.version}`
-                    : '待上传'
-              return (
-                <button
-                  key={item.item_id}
-                  type="button"
-                  className={`vr-item-card${isSelected ? ' is-active' : ''}`}
-                  onClick={() => handleSelectItem(item)}
-                >
-                  <div className="vr-item-card-top">
-                    <span className="vr-item-platform">{item.platform || '短视频'}</span>
-                    <span className={`vr-item-ver${item.versions.length > 1 ? ' is-multi' : ''}`}>
-                      {verText}
-                    </span>
-                  </div>
-                  <strong className="vr-item-title">{item.title}</strong>
-                  <div className="vr-item-card-bottom">
-                    <span>{formatDurationShort(latest?.duration_sec)}</span>
-                    {item.open_feedback_count > 0 ? (
-                      <span className="vr-badge-open">{item.open_feedback_count} 待改</span>
-                    ) : (
-                      <span className="vr-badge-clean">0 意见</span>
-                    )}
-                  </div>
-                </button>
-              )
-            })}
-          </aside>
-
-          <div className="vr-player-col">
-            {activeItem ? (
-              <>
-                <div className="vr-player-head">
-                  <div className="vr-player-heading">
-                    <h2>{activeItem.title}</h2>
-                    <div className="vr-player-tags">
-                      {activeItem.platform ? <span>{activeItem.platform}</span> : null}
-                      {activeItem.template_tag ? <span>{activeItem.template_tag}</span> : null}
-                      {activeVersion ? (
-                        <span>
-                          {activeVersion.width && activeVersion.height
-                            ? `${activeVersion.width}×${activeVersion.height}`
-                            : ''}
-                          {activeVersion.size_bytes
-                            ? ` · ${formatSizeMB(activeVersion.size_bytes)}`
-                            : ''}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                  {sortedVersions.length > 0 ? (
-                    <div className="vr-version-bar" aria-label="版本切换">
-                      {sortedVersions.map((ver) => (
-                        <button
-                          key={ver.id}
-                          type="button"
-                          className={`vr-ver-pill${ver.id === activeVersion?.id ? ' is-active' : ''}`}
-                          onClick={() => handleSwitchVersion(ver)}
-                        >
-                          {ver.label}
-                        </button>
-                      ))}
-                      {activeVersion?.no_bgm_url ? (
-                        <button
-                          type="button"
-                          className={`vr-ver-pill is-ghost${useNoBgm ? ' is-active' : ''}`}
-                          onClick={handleToggleNoBgm}
-                        >
-                          {useNoBgm ? '无 BGM 中' : '切无 BGM'}
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-
-                {activeVersion?.change_note ? (
-                  <div className="vr-change-note">{activeVersion.change_note}</div>
-                ) : null}
-
-                <div className="vr-stage">
-                  {playbackUrl ? (
-                    <video
-                      key={playbackUrl}
-                      ref={videoRef}
-                      className="vr-video"
-                      src={playbackUrl}
-                      controls
-                      playsInline
-                      preload="metadata"
-                      onLoadedMetadata={handleLoadedMetadata}
-                      onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
-                      onDurationChange={(event) => {
-                        if (Number.isFinite(event.currentTarget.duration)) {
-                          setMediaDuration(event.currentTarget.duration)
-                        }
-                      }}
-                    />
-                  ) : (
-                    <div className="vr-no-video">当前版本暂无视频文件</div>
-                  )}
-                </div>
-
-                <div className="vr-timeline-wrap">
-                  <div
-                    className="vr-timeline-track"
-                    role="slider"
-                    tabIndex={0}
-                    aria-label="打点时间轴"
-                    aria-valuemin={0}
-                    aria-valuemax={Math.round(effectiveDuration)}
-                    aria-valuenow={Math.round(currentTime)}
-                    onClick={(event) => {
-                      if (effectiveDuration <= 0) return
-                      const rect = event.currentTarget.getBoundingClientRect()
-                      const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
-                      seekAndPlay(ratio * effectiveDuration)
-                    }}
-                  >
-                    <div
-                      className="vr-timeline-progress"
-                      style={{
-                        width:
-                          effectiveDuration > 0
-                            ? `${Math.min(100, (currentTime / effectiveDuration) * 100)}%`
-                            : '0%',
-                      }}
-                    />
-                    {effectiveDuration > 0
-                      ? itemFeedback.map((fb) => {
-                          const left = Math.min(
-                            99,
-                            Math.max(1, (fb.timestamp_sec / effectiveDuration) * 100),
-                          )
-                          const tone =
-                            fb.status === 'resolved'
-                              ? 'is-resolved'
-                              : fb.scope === 'long_term_rule'
-                                ? 'is-rule'
-                                : 'is-normal'
-                          return (
-                            <button
-                              key={fb.id}
-                              type="button"
-                              className={`vr-pin ${tone}${highlightedId === fb.id ? ' is-selected' : ''}`}
-                              style={{ left: `${left}%` }}
-                              aria-label={`${formatTime(fb.timestamp_sec)} ${fb.comment}`}
-                              onMouseEnter={() => setHoveredPinId(fb.id)}
-                              onMouseLeave={() => setHoveredPinId(null)}
-                              onClick={(event) => {
-                                event.stopPropagation()
-                                seekAndPlay(fb.timestamp_sec, fb.id)
-                              }}
-                            >
-                              {hoveredPinId === fb.id ? (
-                                <span className="vr-pin-tooltip">
-                                  <strong>{formatTime(fb.timestamp_sec)}</strong>
-                                  <span>{fb.comment}</span>
-                                </span>
-                              ) : null}
-                            </button>
-                          )
-                        })
-                      : null}
-                  </div>
-                  <div className="vr-timeline-meta">
-                    <span>{formatTime(currentTime)}</span>
-                    <div className="vr-pin-legend">
-                      <span className="is-rule">● 长期规则</span>
-                      <span className="is-normal">● 仅改本条</span>
-                      <span className="is-resolved">● 已解决</span>
-                    </div>
-                    <span>{formatTime(effectiveDuration)}</span>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  className="vr-capture-btn"
-                  onClick={handleCaptureTimestamp}
-                  disabled={!playbackUrl}
-                >
-                  <span className="vr-capture-icon">⏱</span>
-                  <span>在 {formatTime(currentTime)} 暂停打点留意见</span>
-                </button>
-              </>
-            ) : null}
-          </div>
-
-          <aside className="vr-panel">
-            <div className="vr-panel-tabs" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightTab === 'feedback'}
-                className={rightTab === 'feedback' ? 'is-active' : ''}
-                onClick={() => setRightTab('feedback')}
-              >
-                审片意见 ({itemFeedback.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightTab === 'script'}
-                className={rightTab === 'script' ? 'is-active' : ''}
-                onClick={() => setRightTab('script')}
-              >
-                脚本 / 分镜 / QA
-              </button>
-            </div>
-
-            {rightTab === 'feedback' ? (
-              <div className="vr-feedback-pane">
-                <form className="vr-composer" onSubmit={(event) => void handleSubmitFeedback(event)}>
-                  <div className="vr-composer-head">
-                    <div className="vr-pin-control">
-                      <strong className="vr-pin-time">{formatTime(pinnedTime)}</strong>
-                      <button type="button" onClick={() => handleAdjustPin(-0.5)}>
-                        -0.5s
-                      </button>
-                      <button type="button" onClick={() => handleAdjustPin(0.5)}>
-                        +0.5s
-                      </button>
-                      <button type="button" onClick={() => setPinnedTime(0)}>
-                        全片 00:00
-                      </button>
-                    </div>
-                    <input
-                      type="text"
-                      className="vr-author-input"
-                      placeholder="你的昵称"
-                      value={authorName}
-                      maxLength={40}
-                      onChange={(event) => setAuthorName(event.target.value)}
-                    />
-                  </div>
-
-                  <div className="vr-tag-row">
-                    {CATEGORY_TAGS.map((tag) => (
-                      <button
-                        key={tag}
-                        type="button"
-                        className={`vr-tag-chip${selectedTags.includes(tag) ? ' is-selected' : ''}`}
-                        onClick={() => toggleTag(tag)}
-                      >
-                        {tag}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="vr-scope-row" role="radiogroup" aria-label="意见作用域">
-                    <button
-                      type="button"
-                      className={`vr-scope-btn${scope === 'this_video' ? ' is-active' : ''}`}
-                      onClick={() => setScope('this_video')}
-                    >
-                      仅改本条
-                    </button>
-                    <button
-                      type="button"
-                      className={`vr-scope-btn is-rule${scope === 'long_term_rule' ? ' is-active' : ''}`}
-                      onClick={() => setScope('long_term_rule')}
-                    >
-                      📌 沉淀为长期规则
-                    </button>
-                  </div>
-
-                  <textarea
-                    ref={commentRef}
-                    className="vr-comment-input"
-                    rows={3}
-                    placeholder="这一秒哪里需要调整？Ctrl/Cmd + Enter 提交"
-                    value={comment}
-                    maxLength={2000}
-                    onChange={(event) => setComment(event.target.value)}
-                    onKeyDown={(event) => {
-                      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-                        event.preventDefault()
-                        void handleSubmitFeedback(event)
+        <div className="vr-main">
+          <div className="vr-cinema" ref={stageRef}>
+            <div className="vr-stage" onClick={togglePlay}>
+              {playbackUrl ? (
+                <>
+                  <video
+                    key={playbackUrl}
+                    ref={videoRef}
+                    className="vr-video"
+                    src={playbackUrl}
+                    playsInline
+                    preload="metadata"
+                    onLoadedMetadata={handleLoadedMetadata}
+                    onTimeUpdate={handleTimeUpdate}
+                    onPlay={() => setIsPlaying(true)}
+                    onPause={() => setIsPlaying(false)}
+                    onEnded={() => setIsPlaying(false)}
+                    onDurationChange={(event) => {
+                      if (Number.isFinite(event.currentTarget.duration)) {
+                        setMediaDuration(event.currentTarget.duration)
                       }
                     }}
                   />
-
-                  <div className="vr-composer-foot">
-                    <span className="vr-composer-ver">
-                      标记于 {activeVersion?.label ?? '当前版本'}
+                  {pulseState ? (
+                    <span className="vr-stage-pulse" aria-hidden="true">
+                      {pulseState === 'play' ? <PlayIcon /> : <PauseIcon />}
                     </span>
-                    <button
-                      type="submit"
-                      className="vr-btn is-primary"
-                      disabled={submitting || !activeItem}
-                    >
-                      {submitting ? '提交中…' : '提交意见'}
-                    </button>
-                  </div>
-                </form>
+                  ) : null}
+                  {!isPlaying && !pulseState ? (
+                    <span className="vr-stage-play-hint" aria-hidden="true">
+                      <PlayIcon />
+                    </span>
+                  ) : null}
+                  {selectedRange && loopRange ? (
+                    <span className="vr-loop-badge">
+                      循环 {formatTimeRange(selectedRange.start, selectedRange.end)}
+                    </span>
+                  ) : null}
+                  {useNoBgm ? <span className="vr-audio-badge">无 BGM</span> : null}
+                </>
+              ) : (
+                <div className="vr-no-video">当前版本暂无视频文件</div>
+              )}
+            </div>
 
-                <div className="vr-filter-row">
-                  {(
-                    [
-                      ['all', '全部'],
-                      ['current_version', '当前版本'],
-                      ['long_term_rule', '长期规则'],
-                      ['open', '待处理'],
-                    ] as Array<[FeedbackFilter, string]>
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      className={`vr-filter-chip${feedbackFilter === key ? ' is-active' : ''}`}
-                      onClick={() => setFeedbackFilter(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
+            <div className="vr-controls">
+              <div className="vr-controls-left">
+                <button
+                  type="button"
+                  className="vr-ctrl-btn is-play"
+                  aria-label={isPlaying ? '暂停' : '播放'}
+                  onClick={togglePlay}
+                  disabled={!playbackUrl}
+                >
+                  {isPlaying ? <PauseIcon /> : <PlayIcon />}
+                </button>
+                <span className="vr-timecode">
+                  <strong>{formatTime(currentTime)}</strong>
+                  <span> / {formatTime(effectiveDuration)}</span>
+                </span>
+                <button
+                  type="button"
+                  className={`vr-ctrl-pill${selectedRange ? ' is-active' : ''}`}
+                  onClick={handleToggleRangeMode}
+                  disabled={effectiveDuration <= 0}
+                  title={selectedRange ? '取消区间选择，回到单点' : '在当前时刻开启区间选择'}
+                >
+                  <RangeIcon />
+                  <span>{selectedRange ? '区间中' : '选区间'}</span>
+                </button>
+                {selectedRange ? (
+                  <button
+                    type="button"
+                    className={`vr-ctrl-pill is-loop${loopRange ? ' is-active' : ''}`}
+                    onClick={() => setLoopRange((prev) => !prev)}
+                    title="循环播放当前选中区间"
+                  >
+                    <LoopIcon />
+                    <span>循环</span>
+                  </button>
+                ) : null}
+              </div>
+              <div className="vr-controls-right">
+                <button
+                  type="button"
+                  className="vr-ctrl-btn"
+                  aria-label={isMuted ? '取消静音' : '静音'}
+                  onClick={handleToggleMute}
+                >
+                  {isMuted ? <VolumeOffIcon /> : <VolumeOnIcon />}
+                </button>
+                <button
+                  type="button"
+                  className="vr-ctrl-rate"
+                  onClick={handleCycleRate}
+                  title="切换播放速度"
+                >
+                  {playbackRate}×
+                </button>
+                <button
+                  type="button"
+                  className="vr-ctrl-btn"
+                  aria-label="全屏"
+                  onClick={handleFullscreen}
+                >
+                  <FullscreenIcon />
+                </button>
+              </div>
+            </div>
+
+            <VideoReviewTimeline
+              duration={effectiveDuration}
+              currentTime={currentTime}
+              range={selectedRange}
+              feedback={itemFeedback}
+              highlightedId={highlightedId}
+              disabled={effectiveDuration <= 0}
+              onSeek={(sec, opts) => seekTo(sec, { ...opts, keepAnchor: true })}
+              onSelectPoint={(sec) => {
+                setPinnedTime(roundTenth(sec))
+                setHighlightedId(null)
+              }}
+              onRangeChange={(next) => {
+                setSelectedRange(next)
+                if (next) setPinnedTime(next.start)
+              }}
+              onFeedbackClick={handleFeedbackClick}
+            />
+          </div>
+
+          <aside className="vr-sidebar-panel" aria-label="审片意见">
+            <div className="vr-panel-head">
+              <h2>
+                审片意见 <span>{itemFeedback.length}</span>
+              </h2>
+              <div className="vr-filter-segmented" role="group" aria-label="筛选意见">
+                <button
+                  type="button"
+                  className={feedbackFilter === 'all' ? 'is-active' : ''}
+                  onClick={() => setFeedbackFilter('all')}
+                >
+                  全部
+                </button>
+                <button
+                  type="button"
+                  className={feedbackFilter === 'open' ? 'is-active' : ''}
+                  onClick={() => setFeedbackFilter('open')}
+                >
+                  待处理{openFeedbackCount > 0 ? ` ${openFeedbackCount}` : ''}
+                </button>
+              </div>
+            </div>
+
+            <div className="vr-feedback-scroll">
+              {loadingBatch ? (
+                <div className="vr-empty-guide">加载中…</div>
+              ) : filteredFeedback.length === 0 ? (
+                <div className="vr-empty-guide">
+                  <p className="vr-empty-title">还没有意见</p>
+                  <ol className="vr-guide-steps">
+                    <li><span>1</span>点轨道选时刻，或按住拖出区间</li>
+                    <li><span>2</span>在下方写下修改意见</li>
+                    <li><span>3</span>按 Enter 直接发送</li>
+                  </ol>
                 </div>
-
-                {loadingBatch ? (
-                  <p className="vr-empty-note">更新中…</p>
-                ) : filteredFeedback.length === 0 ? (
-                  <p className="vr-empty-note">暂无符合条件的审片意见</p>
-                ) : (
-                  <ul className="vr-feedback-list">
-                    {filteredFeedback.map((fb) => (
+              ) : (
+                <ul className="vr-fb-list">
+                  {filteredFeedback.map((fb) => {
+                    const isRange = isRangeFeedback(fb)
+                    const isResolved = fb.status === 'resolved'
+                    const isRule = fb.scope === 'long_term_rule'
+                    return (
                       <li
                         key={fb.id}
                         id={`vr-fb-${fb.id}`}
-                        className={`vr-fb-card${fb.status === 'resolved' ? ' is-resolved' : ''}${
-                          fb.scope === 'long_term_rule' ? ' is-rule' : ''
+                        className={`vr-fb-card${isResolved ? ' is-resolved' : ''}${
+                          isRule ? ' is-rule' : ''
                         }${highlightedId === fb.id ? ' is-highlighted' : ''}`}
                       >
-                        <div className="vr-fb-head">
+                        <div className="vr-fb-row-top">
                           <button
                             type="button"
-                            className="vr-fb-time"
-                            onClick={() => seekAndPlay(fb.timestamp_sec, fb.id)}
+                            className={`vr-fb-tc${isRange ? ' is-range' : ''}${isRule ? ' is-rule' : ''}`}
+                            onClick={() => handleFeedbackClick(fb)}
                           >
-                            {formatTime(fb.timestamp_sec)}
+                            {isRange ? '↔ ' : '● '}
+                            {formatTimeRange(fb.timestamp_sec, fb.end_sec)}
                           </button>
-                          <strong className="vr-fb-author">{fb.author_name}</strong>
-                          <span className="vr-fb-ver">v{fb.version}</span>
-                          {fb.scope === 'long_term_rule' ? (
-                            <span className="vr-fb-rule-badge">长期规则</span>
+                          <strong className="vr-fb-author">
+                            {fb.author_name}
+                            {fb.author_is_authenticated ? (
+                              <span className="vr-auth-dot" title="已通过 AM 登录认证" />
+                            ) : null}
+                          </strong>
+                          {sortedVersions.length >= 2 ? (
+                            <span className="vr-fb-ver">v{fb.version}</span>
                           ) : null}
+                          {isRule ? <span className="vr-fb-rule-pill">长期规则</span> : null}
+                          <div className="vr-fb-hover-actions">
+                            <button
+                              type="button"
+                              aria-label={isResolved ? '重新打开' : '标记已解决'}
+                              title={isResolved ? '重新打开' : '标记已解决'}
+                              disabled={busyFeedbackId === fb.id}
+                              onClick={() => void handleToggleStatus(fb)}
+                            >
+                              <CheckIcon />
+                            </button>
+                            <button
+                              type="button"
+                              className="is-danger"
+                              aria-label="删除意见"
+                              title="删除"
+                              disabled={busyFeedbackId === fb.id}
+                              onClick={() => setConfirmDelete(fb)}
+                            >
+                              <TrashIcon />
+                            </button>
+                          </div>
                         </div>
+                        <p className="vr-fb-body">{fb.comment}</p>
                         {fb.category_tags.length > 0 ? (
                           <div className="vr-fb-tags">
                             {fb.category_tags.map((tag) => (
@@ -1017,47 +1324,158 @@ export default function VideoReviewPage({ merchantId }: Props) {
                             ))}
                           </div>
                         ) : null}
-                        <p className="vr-fb-comment">{fb.comment}</p>
-                        <div className="vr-fb-actions">
-                          <button
-                            type="button"
-                            disabled={busyFeedbackId === fb.id}
-                            onClick={() => void handleToggleStatus(fb)}
-                          >
-                            {fb.status === 'resolved' ? '重新打开' : '标记已解决'}
-                          </button>
-                          <button
-                            type="button"
-                            className="is-danger"
-                            disabled={busyFeedbackId === fb.id}
-                            onClick={() => setConfirmDelete(fb)}
-                          >
-                            删除
-                          </button>
-                        </div>
                       </li>
-                    ))}
-                  </ul>
-                )}
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
+
+            <form className="vr-composer" onSubmit={(event) => void handleSubmitFeedback(event)}>
+              <div className="vr-composer-top">
+                <div className="vr-anchor-group">
+                  <span className={`vr-anchor-pill${selectedRange ? ' is-range' : ''}`}>
+                    {selectedRange ? '↔ ' : '● '}
+                    {anchorLabel}
+                  </span>
+                  {selectedRange ? (
+                    <button
+                      type="button"
+                      className="vr-anchor-action"
+                      onClick={() => {
+                        setSelectedRange(null)
+                        setPinnedTime(roundTenth(currentTime))
+                      }}
+                    >
+                      × 改单点
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="vr-anchor-action"
+                      disabled={effectiveDuration <= 0}
+                      onClick={handleToggleRangeMode}
+                    >
+                      设区间
+                    </button>
+                  )}
+                </div>
+
+                <div className="vr-identity-wrap" ref={identityRef}>
+                  {viewer.authenticated ? (
+                    <span className="vr-identity-chip is-authed" title={viewer.email || viewer.user_name}>
+                      <span className="vr-avatar">{avatarLetter}</span>
+                      <span>{viewer.user_name}</span>
+                    </span>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="vr-identity-chip is-guest"
+                        onClick={() => setIdentityOpen((prev) => !prev)}
+                      >
+                        <span className="vr-avatar">{avatarLetter}</span>
+                        <span>{guestName.trim() || '填昵称'}</span>
+                      </button>
+                      {identityOpen ? (
+                        <div className="vr-identity-popover">
+                          <label>
+                            <span>临时昵称（自动记住）</span>
+                            <input
+                              type="text"
+                              value={guestName}
+                              maxLength={40}
+                              autoFocus
+                              placeholder="例如：张小花"
+                              onChange={(event) => setGuestName(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault()
+                                  setIdentityOpen(false)
+                                }
+                              }}
+                            />
+                          </label>
+                          {viewer.login_url ? (
+                            <a href={viewer.login_url} className="vr-am-login-link">
+                              去 AM 登录自动识别姓名 →
+                            </a>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+                </div>
               </div>
-            ) : (
-              <div className="vr-script-pane">
-                <div className="vr-doc-card">
-                  <h3>脚本文案</h3>
-                  <pre>{activeVersion?.script_snapshot || activeItem?.script_text || '暂无脚本文案'}</pre>
-                </div>
-                <div className="vr-doc-card">
-                  <h3>分镜节奏</h3>
-                  <pre>
-                    {activeVersion?.storyboard_snapshot || activeItem?.storyboard_text || '暂无分镜说明'}
-                  </pre>
-                </div>
-                <div className="vr-doc-card">
-                  <h3>QA 摘要</h3>
-                  <QaSummaryView data={activeVersion?.qa_snapshot ?? activeItem?.qa_summary} />
-                </div>
+
+              <div className="vr-composer-input-row">
+                <textarea
+                  ref={commentRef}
+                  className="vr-composer-textarea"
+                  rows={2}
+                  placeholder={composerPlaceholder}
+                  value={comment}
+                  maxLength={2000}
+                  onChange={(event) => setComment(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      event.preventDefault()
+                      void handleSubmitFeedback()
+                    }
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="vr-send-btn"
+                  aria-label="发送意见"
+                  disabled={submitting || !activeItem || !comment.trim()}
+                >
+                  <SendIcon />
+                </button>
               </div>
-            )}
+
+              <div className="vr-composer-foot">
+                <button
+                  type="button"
+                  className={`vr-micro-toggle${scope === 'long_term_rule' ? ' is-rule-active' : ''}`}
+                  onClick={() =>
+                    setScope((prev) => (prev === 'long_term_rule' ? 'this_video' : 'long_term_rule'))
+                  }
+                >
+                  <PinIcon />
+                  <span>长期规则</span>
+                </button>
+                <button
+                  type="button"
+                  className={`vr-micro-toggle${tagsExpanded || selectedTags.length > 0 ? ' is-tag-active' : ''}`}
+                  onClick={() => setTagsExpanded((prev) => !prev)}
+                >
+                  <span>
+                    + 标签{selectedTags.length > 0 ? ` (${selectedTags.length})` : ''}
+                  </span>
+                </button>
+                {!viewer.authenticated && viewer.login_url ? (
+                  <a href={viewer.login_url} className="vr-foot-login">
+                    去 AM 登录
+                  </a>
+                ) : null}
+              </div>
+
+              {tagsExpanded ? (
+                <div className="vr-tag-drawer">
+                  {CATEGORY_TAGS.map((tag) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      className={`vr-tag-chip${selectedTags.includes(tag) ? ' is-selected' : ''}`}
+                      onClick={() => toggleTag(tag)}
+                    >
+                      {tag}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </form>
           </aside>
         </div>
       )}
@@ -1068,11 +1486,11 @@ export default function VideoReviewPage({ merchantId }: Props) {
             className="vr-modal"
             role="dialog"
             aria-modal="true"
-            aria-label="导出 AI 审片 JSON"
+            aria-label="导出 JSON"
             onClick={(event) => event.stopPropagation()}
           >
             <div className="vr-modal-head">
-              <h2>导出 AI 审片 JSON</h2>
+              <h2>导出 JSON</h2>
               <button type="button" className="vr-btn" onClick={() => setExportOpen(false)}>
                 关闭
               </button>
@@ -1083,7 +1501,7 @@ export default function VideoReviewPage({ merchantId }: Props) {
                 className={exportMode === 'batch' ? 'is-active' : ''}
                 onClick={() => void loadExportData('batch')}
               >
-                当前批次完整导出
+                当前批次
               </button>
               <button
                 type="button"
@@ -1101,7 +1519,7 @@ export default function VideoReviewPage({ merchantId }: Props) {
                 disabled={exportLoading || !exportJson}
                 onClick={() => {
                   void copyText(exportJson).then((ok) =>
-                    showToast(ok ? '已复制 JSON 到剪贴板' : '复制失败'),
+                    showToast(ok ? '已复制 JSON' : '复制失败'),
                   )
                 }}
               >
@@ -1121,7 +1539,11 @@ export default function VideoReviewPage({ merchantId }: Props) {
       ) : null}
 
       {uploadOpen && batchDetail ? (
-        <div className="vr-modal-backdrop" role="presentation" onClick={() => !uploading && setUploadOpen(false)}>
+        <div
+          className="vr-modal-backdrop"
+          role="presentation"
+          onClick={() => !uploading && setUploadOpen(false)}
+        >
           <form
             className="vr-modal"
             role="dialog"
@@ -1176,7 +1598,7 @@ export default function VideoReviewPage({ merchantId }: Props) {
             <label className="vr-field">
               <span>改动说明</span>
               <textarea
-                rows={3}
+                rows={2}
                 placeholder="简述这一版修改了什么"
                 value={uploadNote}
                 onChange={(event) => setUploadNote(event.target.value)}
@@ -1202,7 +1624,10 @@ export default function VideoReviewPage({ merchantId }: Props) {
       {confirmDelete ? (
         <ConfirmDialog
           title="删除审片意见"
-          description={`确定删除 ${confirmDelete.author_name} 在 ${formatTime(confirmDelete.timestamp_sec)} 的意见？`}
+          description={`确定删除 ${confirmDelete.author_name} 在 ${formatTimeRange(
+            confirmDelete.timestamp_sec,
+            confirmDelete.end_sec,
+          )} 的意见？`}
           confirmLabel="删除"
           busy={busyFeedbackId === confirmDelete.id}
           onConfirm={() => void handleConfirmDelete()}

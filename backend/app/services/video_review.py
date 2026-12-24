@@ -118,16 +118,73 @@ def _serialize_version(doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _format_timecode(seconds: float) -> str:
+    safe = max(0.0, float(seconds))
+    total_tenths = int(round(safe * 10))
+    mins = total_tenths // 600
+    secs = (total_tenths % 600) // 10
+    tenths = total_tenths % 10
+    return f"{mins:02d}:{secs:02d}.{tenths}"
+
+
+def _validate_end_sec(
+    timestamp_sec: float,
+    raw_end: Any,
+    duration_sec: float | None = None,
+) -> float | None:
+    if raw_end is None:
+        return None
+    end_sec = round(float(raw_end), 1)
+    if end_sec == timestamp_sec:
+        return None
+    if end_sec < timestamp_sec:
+        raise VideoReviewError(400, "invalid_time_range", "区间结束时间必须大于开始时间")
+    if duration_sec is not None and duration_sec > 0:
+        max_dur = round(float(duration_sec), 1)
+        if end_sec > max_dur + 0.2:
+            raise VideoReviewError(
+                400,
+                "invalid_time_range",
+                f"区间结束时间不能超过视频时长（{_format_timecode(max_dur)}）",
+            )
+        if end_sec > max_dur:
+            end_sec = max_dur
+            if end_sec <= timestamp_sec:
+                return None
+    return end_sec
+
+
 def _serialize_feedback(doc: dict[str, Any]) -> dict[str, Any]:
+    timestamp_sec = round(float(doc.get("timestamp_sec") or 0.0), 1)
+    raw_end = doc.get("end_sec")
+    end_sec = round(float(raw_end), 1) if raw_end is not None else None
+    if end_sec is not None and end_sec <= timestamp_sec:
+        end_sec = None
+    is_range = end_sec is not None
+    timecode_label = (
+        f"{_format_timecode(timestamp_sec)} - {_format_timecode(end_sec)}"
+        if is_range
+        else _format_timecode(timestamp_sec)
+    )
+    author_id = str(doc.get("author_id") or "").strip() or "anonymous"
+    author_is_authenticated = bool(
+        doc["author_is_authenticated"]
+        if "author_is_authenticated" in doc and doc.get("author_is_authenticated") is not None
+        else (author_id != "anonymous")
+    )
     return {
         "id": str(doc["_id"]),
         "batch_id": str(doc["batch_id"]),
         "item_id": str(doc["item_id"]),
         "version_id": str(doc.get("version_id") or ""),
         "version": int(doc.get("version") or 1),
-        "timestamp_sec": round(float(doc.get("timestamp_sec") or 0.0), 1),
-        "end_sec": round(float(doc["end_sec"]), 1) if doc.get("end_sec") is not None else None,
+        "timestamp_sec": timestamp_sec,
+        "end_sec": end_sec,
+        "is_range": is_range,
+        "timecode_label": timecode_label,
+        "author_id": author_id,
         "author_name": str(doc.get("author_name") or "匿名同事"),
+        "author_is_authenticated": author_is_authenticated,
         "category_tags": list(doc.get("category_tags") or []),
         "scope": str(doc.get("scope") or "this_video"),
         "comment": str(doc.get("comment") or ""),
@@ -551,6 +608,7 @@ def create_feedback(
     batch_ref: str,
     item_id: str,
     payload: dict[str, Any],
+    viewer: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     batch = _find_batch(db, batch_ref)
     batch_id = str(batch["_id"])
@@ -564,20 +622,41 @@ def create_feedback(
     comment = str(payload.get("comment") or "").strip()
     if not comment:
         raise VideoReviewError(400, "empty_comment", "请填写审片意见")
-    author_name = str(payload.get("author_name") or "").strip()[:40]
-    if not author_name:
-        raise VideoReviewError(400, "empty_author", "请填写你的昵称")
+
+    viewer_info = viewer or {}
+    viewer_id = str(viewer_info.get("user_id") or "").strip()
+    viewer_name = str(viewer_info.get("user_name") or "").strip()[:40]
+    viewer_authed = bool(
+        viewer_info.get("authenticated")
+        and viewer_id
+        and viewer_id != "anonymous"
+        and viewer_name
+    )
+    if viewer_authed:
+        author_id = viewer_id
+        author_name = viewer_name
+        author_is_authenticated = True
+    else:
+        author_id = "anonymous"
+        author_name = str(payload.get("author_name") or "").strip()[:40]
+        author_is_authenticated = False
+        if not author_name:
+            raise VideoReviewError(400, "empty_author", "请填写你的昵称")
+
     scope = str(payload.get("scope") or "this_video").strip()
     if scope not in ALLOWED_FEEDBACK_SCOPES:
         raise VideoReviewError(400, "invalid_scope", "作用域仅支持 this_video 或 long_term_rule")
 
     version_id = str(payload.get("version_id") or item.get("current_version_id") or "").strip()
     version_num = 1
+    duration_sec: float | None = None
     if version_id:
         ver_doc = db[VERSION_COLLECTION].find_one({"_id": version_id})
         if ver_doc is None or str(ver_doc.get("batch_id")) != batch_id or str(ver_doc.get("item_id")) != item_id:
             raise VideoReviewError(404, "version_not_found", "指定的视频版本不存在")
         version_num = int(ver_doc.get("version") or 1)
+        if ver_doc.get("duration_sec") is not None:
+            duration_sec = float(ver_doc["duration_sec"])
     else:
         latest = list(
             db[VERSION_COLLECTION]
@@ -588,10 +667,11 @@ def create_feedback(
         if latest:
             version_id = str(latest[0]["_id"])
             version_num = int(latest[0].get("version") or 1)
+            if latest[0].get("duration_sec") is not None:
+                duration_sec = float(latest[0]["duration_sec"])
 
     timestamp_sec = max(0.0, round(float(payload.get("timestamp_sec") or 0.0), 1))
-    raw_end = payload.get("end_sec")
-    end_sec = max(timestamp_sec, round(float(raw_end), 1)) if raw_end is not None else None
+    end_sec = _validate_end_sec(timestamp_sec, payload.get("end_sec"), duration_sec)
     now = _now()
     doc = {
         "_id": f"vrf_{uuid.uuid4().hex[:12]}",
@@ -601,7 +681,9 @@ def create_feedback(
         "version": version_num,
         "timestamp_sec": timestamp_sec,
         "end_sec": end_sec,
+        "author_id": author_id,
         "author_name": author_name,
+        "author_is_authenticated": author_is_authenticated,
         "category_tags": _normalize_tags(payload.get("category_tags")),
         "scope": scope,
         "comment": comment[:2000],
@@ -641,9 +723,20 @@ def update_feedback(db: Any, feedback_id: str, payload: dict[str, Any]) -> dict[
         updates["category_tags"] = _normalize_tags(payload["category_tags"])
     if payload.get("timestamp_sec") is not None:
         updates["timestamp_sec"] = max(0.0, round(float(payload["timestamp_sec"]), 1))
-    if "end_sec" in payload:
-        raw_end = payload.get("end_sec")
-        updates["end_sec"] = round(float(raw_end), 1) if raw_end is not None else None
+    effective_start = float(updates.get("timestamp_sec", round(float(doc.get("timestamp_sec") or 0.0), 1)))
+    if "end_sec" in payload or "timestamp_sec" in updates:
+        duration_sec: float | None = None
+        version_id = str(doc.get("version_id") or "").strip()
+        if version_id:
+            ver_doc = db[VERSION_COLLECTION].find_one({"_id": version_id})
+            if ver_doc is not None and ver_doc.get("duration_sec") is not None:
+                duration_sec = float(ver_doc["duration_sec"])
+        if "end_sec" in payload:
+            updates["end_sec"] = _validate_end_sec(effective_start, payload.get("end_sec"), duration_sec)
+        else:
+            existing_end = doc.get("end_sec")
+            if existing_end is not None and round(float(existing_end), 1) <= effective_start:
+                updates["end_sec"] = None
     db[FEEDBACK_COLLECTION].update_one({"_id": doc["_id"]}, {"$set": updates})
     refreshed = db[FEEDBACK_COLLECTION].find_one({"_id": doc["_id"]})
     return _serialize_feedback(refreshed or {**doc, **updates})

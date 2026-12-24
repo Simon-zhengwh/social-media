@@ -1012,6 +1012,14 @@ export type VideoReviewItem = {
   long_term_rule_count: number
 }
 
+export type VideoReviewViewer = {
+  authenticated: boolean
+  user_id: string
+  user_name: string
+  email?: string
+  login_url?: string | null
+}
+
 export type VideoReviewFeedback = {
   id: string
   batch_id: string
@@ -1020,7 +1028,11 @@ export type VideoReviewFeedback = {
   version: number
   timestamp_sec: number
   end_sec: number | null
+  is_range?: boolean
+  timecode_label?: string
+  author_id?: string
   author_name: string
+  author_is_authenticated?: boolean
   category_tags: string[]
   scope: VideoReviewScope
   comment: string
@@ -1032,11 +1044,13 @@ export type VideoReviewFeedback = {
 export type VideoReviewBatchDetail = VideoReviewBatchSummary & {
   items: VideoReviewItem[]
   feedback: VideoReviewFeedback[]
+  viewer?: VideoReviewViewer
 }
 
 export type VideoReviewBatchesResponse = {
   items: VideoReviewBatchSummary[]
   merchant_long_term_rule_count: number
+  viewer?: VideoReviewViewer
 }
 
 export type VideoReviewExport = {

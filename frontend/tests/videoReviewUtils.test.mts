@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import {
+  buildRulerTicks,
+  clampTime,
+  formatTime,
+  formatTimeRange,
+  isRangeFeedback,
+  packRangeFeedback,
+} from '../src/components/videoReviewUtils.ts'
+import type { VideoReviewFeedback } from '../src/types.ts'
+
+function makeFeedback(
+  id: string,
+  timestamp_sec: number,
+  end_sec: number | null,
+): VideoReviewFeedback {
+  return {
+    id,
+    batch_id: 'b1',
+    item_id: 'i1',
+    version_id: 'v1',
+    version: 1,
+    timestamp_sec,
+    end_sec,
+    author_name: 'Tester',
+    category_tags: [],
+    scope: 'this_video',
+    comment: id,
+    status: 'open',
+    created_at: null,
+    updated_at: null,
+  }
+}
+
+test('formatTime and formatTimeRange format tenths cleanly', () => {
+  assert.equal(formatTime(0), '00:00.0')
+  assert.equal(formatTime(5.24), '00:05.2')
+  assert.equal(formatTime(65.9), '01:05.9')
+  assert.equal(formatTimeRange(4.2, 7.8), '00:04.2 – 00:07.8')
+  assert.equal(formatTimeRange(4.2, null), '00:04.2')
+  assert.equal(formatTimeRange(4.2, 4.2), '00:04.2')
+})
+
+test('clampTime restricts seconds inside video duration', () => {
+  assert.equal(clampTime(-2, 16.1), 0)
+  assert.equal(clampTime(19.5, 16.1), 16.1)
+  assert.equal(clampTime(3.46, 16.1), 3.5)
+})
+
+test('buildRulerTicks adapts density to clip duration', () => {
+  const shortTicks = buildRulerTicks(8)
+  assert.deepEqual(
+    shortTicks.filter((t) => t.major).map((t) => t.label),
+    ['0s', '2s', '4s', '6s', '8s'],
+  )
+  const medTicks = buildRulerTicks(16.1)
+  assert.deepEqual(
+    medTicks.filter((t) => t.major).map((t) => t.label),
+    ['0s', '5s', '10s', '15s'],
+  )
+})
+
+test('packRangeFeedback assigns non-overlapping lanes up to maxLanes', () => {
+  const items = [
+    makeFeedback('pt', 3.0, null),
+    makeFeedback('r1', 1.0, 5.0),
+    makeFeedback('r2', 2.0, 6.0),
+    makeFeedback('r3', 5.5, 8.0),
+    makeFeedback('r4', 3.0, 7.0),
+  ]
+  assert.equal(isRangeFeedback(items[0]), false)
+  assert.equal(isRangeFeedback(items[1]), true)
+  const packed = packRangeFeedback(items, 3)
+  assert.equal(packed.ranges.length, 4)
+  assert.equal(packed.laneCount, 3)
+  const laneById = Object.fromEntries(packed.ranges.map((r) => [r.feedback.id, r.lane]))
+  assert.equal(laneById.r1, 0)
+  assert.equal(laneById.r2, 1)
+  assert.equal(laneById.r4, 2)
+  assert.equal(laneById.r3, 0)
+})

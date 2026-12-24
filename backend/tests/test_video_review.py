@@ -283,3 +283,231 @@ def test_upload_rejects_oversize_and_bad_format(client: TestClient):
         files={"video": ("big.mp4", b"0" * 1_100_000, "video/mp4")},
     )
     assert too_big.status_code == 413
+
+
+def test_range_feedback_validation_and_authenticated_actor_binding(tmp_path: Path):
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    db = _FakeDb()
+    settings = Settings(
+        storage_dir=str(tmp_path / "storage"),
+        am_base_url="https://am.connexup-uat.net",
+        max_video_review_bytes=1_000_000,
+    )
+    store = LocalObjectStore(settings.storage_path / "objects")
+    current_actor: dict[str, Any] = {
+        "user_id": "emp-42",
+        "user_name": "Simon Zheng",
+        "email": "simon@connexup.net",
+        "authenticated": True,
+    }
+
+    app = FastAPI()
+    app.state.db = db
+    app.state.store = store
+    app.state.settings = settings
+    app.state.merchant_id = "merchant-1"
+
+    class _InjectActor(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            request.state.actor = dict(current_actor)
+            return await call_next(request)
+
+    app.add_middleware(_InjectActor)
+
+    @app.exception_handler(service.VideoReviewError)
+    async def _handle(_, exc: service.VideoReviewError):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
+    app.include_router(video_review_route.router, prefix="/api/merchants/{merchant_id}")
+    client = TestClient(app)
+
+    client.post(
+        "/api/merchants/merchant-1/video-review/batches",
+        json={
+            "slug": "range-batch",
+            "title": "Range Batch",
+            "items": [{"item_id": "clip-1", "title": "Clip 1"}],
+        },
+    )
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"0" * 1024
+    v1 = client.post(
+        "/api/merchants/merchant-1/video-review/batches/range-batch/items/clip-1/versions",
+        data={"label": "v1", "duration_sec": "12.0"},
+        files={"video": ("clip.mp4", fake_mp4, "video/mp4")},
+    ).json()
+
+    # Batch responses expose authenticated viewer
+    batches = client.get("/api/merchants/merchant-1/video-review/batches").json()
+    assert batches["viewer"]["authenticated"] is True
+    assert batches["viewer"]["user_id"] == "emp-42"
+    assert batches["viewer"]["user_name"] == "Simon Zheng"
+    assert batches["viewer"]["login_url"] == "https://am.connexup-uat.net/"
+
+    # Authenticated user overrides spoofed author_name and saves range end_sec
+    fb_range = client.post(
+        "/api/merchants/merchant-1/video-review/batches/range-batch/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "timestamp_sec": 3.04,
+            "end_sec": 6.54,
+            "author_name": "伪造昵称",
+            "comment": "这段转场太急",
+        },
+    )
+    assert fb_range.status_code == 201
+    created = fb_range.json()
+    assert created["author_id"] == "emp-42"
+    assert created["author_name"] == "Simon Zheng"
+    assert created["author_is_authenticated"] is True
+    assert created["timestamp_sec"] == 3.0
+    assert created["end_sec"] == 6.5
+    assert created["is_range"] is True
+    assert created["timecode_label"] == "00:03.0 - 00:06.5"
+
+    # end_sec equal to timestamp_sec collapses to single point (null)
+    fb_eq = client.post(
+        "/api/merchants/merchant-1/video-review/batches/range-batch/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "timestamp_sec": 5.0,
+            "end_sec": 5.0,
+            "comment": "单点意见",
+        },
+    )
+    assert fb_eq.status_code == 201
+    assert fb_eq.json()["end_sec"] is None
+    assert fb_eq.json()["is_range"] is False
+    assert fb_eq.json()["timecode_label"] == "00:05.0"
+
+    # Invalid ranges rejected
+    bad_order = client.post(
+        "/api/merchants/merchant-1/video-review/batches/range-batch/items/clip-1/feedback",
+        json={"version_id": v1["id"], "timestamp_sec": 6.0, "end_sec": 4.0, "comment": "bad"},
+    )
+    assert bad_order.status_code == 400
+    over_duration = client.post(
+        "/api/merchants/merchant-1/video-review/batches/range-batch/items/clip-1/feedback",
+        json={"version_id": v1["id"], "timestamp_sec": 2.0, "end_sec": 15.0, "comment": "too long"},
+    )
+    assert over_duration.status_code == 400
+
+    # Patch end_sec on existing feedback
+    patched = client.patch(
+        f"/api/merchants/merchant-1/video-review/feedback/{created['id']}",
+        json={"end_sec": 8.2},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["end_sec"] == 8.2
+    assert patched.json()["timecode_label"] == "00:03.0 - 00:08.2"
+
+    # Export carries range and author authentication metadata
+    exported = client.get("/api/merchants/merchant-1/video-review/batches/range-batch/export").json()
+    exp_fb = exported["items"][0]["feedback"][0]
+    assert exp_fb["is_range"] is True
+    assert exp_fb["end_sec"] == 8.2
+    assert exp_fb["author_id"] == "emp-42"
+    assert exp_fb["author_is_authenticated"] is True
+
+    # Unauthenticated visitor falls back to explicit nickname
+    current_actor.clear()
+    current_actor.update({"user_id": "anonymous", "user_name": "访客", "email": "", "authenticated": False})
+    missing_name = client.post(
+        "/api/merchants/merchant-1/video-review/batches/range-batch/items/clip-1/feedback",
+        json={"version_id": v1["id"], "timestamp_sec": 1.0, "comment": "no name"},
+    )
+    assert missing_name.status_code == 400
+    guest_ok = client.post(
+        "/api/merchants/merchant-1/video-review/batches/range-batch/items/clip-1/feedback",
+        json={"version_id": v1["id"], "timestamp_sec": 1.0, "author_name": "小周", "comment": "guest ok"},
+    )
+    assert guest_ok.status_code == 201
+    assert guest_ok.json()["author_id"] == "anonymous"
+    assert guest_ok.json()["author_name"] == "小周"
+    assert guest_ok.json()["author_is_authenticated"] is False
+
+
+def test_remote_media_proxy_adds_accept_ranges_and_forwards_range(tmp_path: Path, monkeypatch):
+    import httpx
+
+    db = _FakeDb()
+    settings = Settings(storage_dir=str(tmp_path / "storage"), max_video_review_bytes=1_000_000)
+    store = LocalObjectStore(settings.storage_path / "objects")
+    db.video_review_versions.insert_one({
+        "_id": "vrv_remote",
+        "batch_id": "vrb_1",
+        "item_id": "clip-1",
+        "version": 1,
+        "object_key": "artifacts/video-review/vrb_1/clip-1/v1.mp4",
+        "video_url": "https://blob.example.test/v1.mp4",
+    })
+    seen: list[dict[str, str]] = []
+
+    class _FakeUpstreamStream:
+        def __init__(self, status_code: int, headers: dict[str, str], body: bytes) -> None:
+            self.status_code = status_code
+            self.headers = httpx.Headers(headers)
+            self._body = body
+
+        async def aiter_bytes(self, chunk_size: int = 262144):
+            yield self._body
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def build_request(self, method: str, url: str, headers: dict[str, str] | None = None):
+            seen.append({"method": method, "url": url, **(headers or {})})
+            return {"method": method, "url": url, "headers": headers or {}}
+
+        async def send(self, request, stream: bool = False):
+            if "Range" in request["headers"]:
+                return _FakeUpstreamStream(
+                    206,
+                    {"content-type": "video/mp4", "content-length": "4", "content-range": "bytes 0-3/10"},
+                    b"ftyp",
+                )
+            return _FakeUpstreamStream(
+                200,
+                {"content-type": "video/mp4", "content-length": "10"},
+                b"0000ftyp00",
+            )
+
+        async def head(self, url: str, headers: dict[str, str] | None = None):
+            seen.append({"method": "HEAD", "url": url, **(headers or {})})
+            return _FakeUpstreamStream(200, {"content-type": "video/mp4", "content-length": "10"}, b"")
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(video_review_route.httpx, "AsyncClient", _FakeAsyncClient)
+
+    app = FastAPI()
+    app.state.db = db
+    app.state.store = store
+    app.state.settings = settings
+    app.state.merchant_id = "merchant-1"
+    app.include_router(video_review_route.router, prefix="/api/merchants/{merchant_id}")
+    client = TestClient(app)
+
+    head_resp = client.head("/api/merchants/merchant-1/video-review/versions/vrv_remote/media")
+    assert head_resp.status_code == 200
+    assert head_resp.headers["accept-ranges"] == "bytes"
+    assert seen[-1]["x-ms-version"] == "2020-10-02"
+
+    range_resp = client.get(
+        "/api/merchants/merchant-1/video-review/versions/vrv_remote/media",
+        headers={"Range": "bytes=0-3"},
+    )
+    assert range_resp.status_code == 206
+    assert range_resp.headers["accept-ranges"] == "bytes"
+    assert range_resp.headers["content-range"] == "bytes 0-3/10"
+    assert range_resp.content == b"ftyp"

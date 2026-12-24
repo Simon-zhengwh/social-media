@@ -198,6 +198,16 @@ export default function App() {
     initialMerchantId ? null : '缺少 merchant_id，请从 AM Console 重新选择商家进入',
   )
   const [studioRevision, setStudioRevision] = useState(0)
+  const [reviewSidebarOpen, setReviewSidebarOpen] = useState(false)
+
+  useEffect(() => {
+    if (!reviewSidebarOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setReviewSidebarOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [reviewSidebarOpen])
 
   const loadBrands = useCallback(async (showLoading = true) => {
     if (showLoading) {
@@ -346,6 +356,7 @@ export default function App() {
     if (next === 'media-migration' && !mediaMigrationAllowed) return
     if (next === view && next === 'whole') return
     setView(next)
+    setReviewSidebarOpen(false)
     updateUrl(next)
     if (next === 'assets') {
       void loadAssets(assetQuery, false, 0, true, assetTagQuery, assetSearch?.id ?? '')
@@ -496,7 +507,18 @@ export default function App() {
   }
 
   return (
-    <div className={`app-layout${visibleView === 'video-review' ? ' is-video-review' : ''}`}>
+    <div
+      className={`app-layout${visibleView === 'video-review' ? ' is-video-review' : ''}${
+        visibleView === 'video-review' && reviewSidebarOpen ? ' is-drawer-open' : ''
+      }`}
+    >
+      {visibleView === 'video-review' && reviewSidebarOpen ? (
+        <div
+          className="vr-drawer-backdrop"
+          role="presentation"
+          onClick={() => setReviewSidebarOpen(false)}
+        />
+      ) : null}
       <Sidebar
         view={visibleView}
         onChange={handleViewChange}
@@ -541,7 +563,10 @@ export default function App() {
             onGoAssets={() => handleViewChange('assets')}
             />
         ) : visibleView === 'video-review' ? (
-          <VideoReviewPage merchantId={initialMerchantId} />
+          <VideoReviewPage
+            merchantId={initialMerchantId}
+            onOpenMenu={() => setReviewSidebarOpen(true)}
+          />
  ) : visibleView === 'agent-tests' ? (
           <AgentTestPage />
         ) : visibleView === 'tasks' ? (

@@ -324,3 +324,56 @@ def test_the_local_bypass_is_ignored_when_it_is_disabled_or_the_origin_is_public
     deployed = TestClient(public).get("/api/merchants/local-merchant/probe")
     assert deployed.status_code == 200
     assert deployed.json()["user_id"] == "anonymous"
+
+
+def test_middleware_resolves_am_identity_cookie_on_video_review_and_caches_it():
+    from app.middleware import clear_identity_cache
+
+    clear_identity_cache()
+    app, _ = _app()
+    calls = []
+
+    class IdentityAM(FakeAM):
+        def identity(self, cookie):
+            calls.append(cookie)
+            if "valid-sess" in cookie:
+                return {
+                    "id": "u-99",
+                    "email": "simon.zheng@connexup.net",
+                    "first_name": "Simon",
+                    "last_name": "Zheng",
+                    "roles": [],
+                }
+            return None
+
+    app.state.am = IdentityAM()
+
+    @app.get("/api/merchants/{merchant_id}/video-review/batches")
+    def vr_batches(request: Request):
+        return request.state.actor
+
+    client = TestClient(app)
+    # Without AMSessionId cookie -> stays anonymous, zero AM call
+    anon = client.get("/api/merchants/m1/video-review/batches").json()
+    assert anon["user_id"] == "anonymous"
+    assert anon["authenticated"] is False
+    assert calls == []
+
+    # With valid AMSessionId cookie -> resolves real user and caches subsequent call
+    authed1 = client.get(
+        "/api/merchants/m1/video-review/batches",
+        headers={"Cookie": "AMSessionId=valid-sess"},
+    ).json()
+    authed2 = client.get(
+        "/api/merchants/m1/video-review/batches",
+        headers={"Cookie": "AMSessionId=valid-sess"},
+    ).json()
+    assert authed1 == {
+        "user_id": "u-99",
+        "user_name": "Simon Zheng",
+        "email": "simon.zheng@connexup.net",
+        "authenticated": True,
+    }
+    assert authed2 == authed1
+    assert len(calls) == 1
+    clear_identity_cache()

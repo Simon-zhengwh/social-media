@@ -160,3 +160,18 @@ def test_delete_media_reports_am_errors():
     with pytest.raises(AMClientError) as exc:
         am.delete_media("AMSessionId=abc", "m1", ["media-1"])
     assert exc.value.status_code == 403
+
+
+def test_identity_returns_user_or_none_on_401():
+    def handler(request: httpx.Request):
+        assert request.url.path == "/ajax/user/identity"
+        if request.headers.get("cookie") == "AMSessionId=valid":
+            return httpx.Response(200, json={
+                "id": "u1", "email": "a@b.com", "first_name": "Alice", "last_name": "Li", "roles": [],
+            })
+        return httpx.Response(401, json={"error": {"code": "UNAUTHORIZED"}})
+
+    am = client_with(handler)
+    assert am.identity("") is None
+    assert am.identity("AMSessionId=bad") is None
+    assert am.identity("AMSessionId=valid")["first_name"] == "Alice"

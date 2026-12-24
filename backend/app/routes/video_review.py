@@ -7,8 +7,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.request_context import request_db, request_merchant_id, request_store
@@ -52,10 +53,34 @@ class FeedbackCreatePayload(BaseModel):
     version_id: str | None = None
     timestamp_sec: float = Field(ge=0.0, le=86400.0)
     end_sec: float | None = Field(default=None, ge=0.0, le=86400.0)
-    author_name: str = Field(min_length=1, max_length=40)
+    author_name: str = Field(default="", max_length=40)
     category_tags: list[str] = Field(default_factory=list, max_length=12)
     scope: str = "this_video"
     comment: str = Field(min_length=1, max_length=2000)
+
+
+def _viewer_info(request: Request) -> dict[str, Any]:
+    state = getattr(request, "state", None)
+    actor = getattr(state, "actor", None) or {}
+    if not actor and state is not None:
+        actor = getattr(state, "merchant_context", None) or {}
+    user_id = str(actor.get("user_id") or "anonymous").strip() or "anonymous"
+    user_name = str(actor.get("user_name") or "").strip()
+    is_authenticated = bool(
+        actor.get("authenticated", user_id != "anonymous")
+        and user_id != "anonymous"
+        and user_name
+    )
+    settings = getattr(request.app.state, "settings", None)
+    am_base_url = str(getattr(settings, "am_base_url", "") or "").strip().rstrip("/")
+    login_url = f"{am_base_url}/" if am_base_url else None
+    return {
+        "authenticated": is_authenticated,
+        "user_id": user_id if is_authenticated else "anonymous",
+        "user_name": user_name if is_authenticated else "",
+        "email": str(actor.get("email") or "").strip() if is_authenticated else "",
+        "login_url": login_url,
+    }
 
 
 class FeedbackPatchPayload(BaseModel):
@@ -117,17 +142,23 @@ async def _stream_upload_to_temp(
 
 @router.get("/batches")
 def list_batches(request: Request):
-    return service.list_batches(request_db(request))
+    result = service.list_batches(request_db(request))
+    result["viewer"] = _viewer_info(request)
+    return result
 
 
 @router.post("/batches")
 def upsert_batch(payload: BatchUpsertPayload, request: Request):
-    return service.upsert_batch(request_db(request), payload.model_dump())
+    result = service.upsert_batch(request_db(request), payload.model_dump())
+    result["viewer"] = _viewer_info(request)
+    return result
 
 
 @router.get("/batches/{batch_ref}")
 def get_batch(batch_ref: str, request: Request):
-    return service.get_batch_detail(request_db(request), batch_ref)
+    result = service.get_batch_detail(request_db(request), batch_ref)
+    result["viewer"] = _viewer_info(request)
+    return result
 
 
 @router.patch("/batches/{batch_ref}")
@@ -205,8 +236,8 @@ async def upload_version(
             no_bgm_path.unlink(missing_ok=True)
 
 
-@router.get("/versions/{version_id}/media")
-def get_version_media(version_id: str, request: Request, variant: str = "main"):
+@router.api_route("/versions/{version_id}/media", methods=["GET", "HEAD"])
+async def get_version_media(version_id: str, request: Request, variant: str = "main"):
     local_path, remote_url = service.get_version_media(
         request_db(request),
         request_store(request),
@@ -215,7 +246,55 @@ def get_version_media(version_id: str, request: Request, variant: str = "main"):
     )
     if local_path is not None:
         return FileResponse(local_path, media_type="video/mp4")
-    return RedirectResponse(url=str(remote_url), status_code=302)
+
+    upstream_headers: dict[str, str] = {"x-ms-version": "2020-10-02"}
+    range_header = request.headers.get("range")
+    if range_header:
+        upstream_headers["Range"] = range_header
+    if_range = request.headers.get("if-range")
+    if if_range:
+        upstream_headers["If-Range"] = if_range
+
+    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0), follow_redirects=True)
+    if request.method == "HEAD":
+        try:
+            upstream = await client.head(str(remote_url), headers=upstream_headers)
+        finally:
+            await client.aclose()
+        out_headers = {"Accept-Ranges": "bytes"}
+        for key in ("content-type", "content-length", "content-range", "etag", "last-modified"):
+            if key in upstream.headers:
+                out_headers[key] = upstream.headers[key]
+        out_headers.setdefault("content-type", "video/mp4")
+        out_headers["Cache-Control"] = "public, max-age=3600"
+        return Response(status_code=upstream.status_code, headers=out_headers)
+
+    try:
+        req = client.build_request("GET", str(remote_url), headers=upstream_headers)
+        upstream = await client.send(req, stream=True)
+    except Exception:
+        await client.aclose()
+        raise
+    out_headers = {"Accept-Ranges": "bytes"}
+    for key in ("content-type", "content-length", "content-range", "etag", "last-modified"):
+        if key in upstream.headers:
+            out_headers[key] = upstream.headers[key]
+    out_headers.setdefault("content-type", "video/mp4")
+    out_headers["Cache-Control"] = "public, max-age=3600"
+
+    async def _stream():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=262144):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        _stream(),
+        status_code=upstream.status_code,
+        headers=out_headers,
+    )
 
 
 @router.post("/batches/{batch_ref}/items/{item_id}/feedback", status_code=201)
@@ -230,6 +309,7 @@ def create_feedback(
         batch_ref=batch_ref,
         item_id=item_id,
         payload=payload.model_dump(),
+        viewer=_viewer_info(request),
     )
 
 

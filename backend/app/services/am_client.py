@@ -47,6 +47,17 @@ class AMClient:
     def close(self) -> None:
         self.http.close()
 
+    def identity(self, cookie: str) -> dict[str, Any] | None:
+        """Return the currently signed-in AM employee, or None when unauthenticated."""
+        if not cookie or not cookie.strip():
+            return None
+        try:
+            return self._get("/ajax/user/identity", cookie=cookie)
+        except AMClientError as exc:
+            if exc.status_code in {401, 404}:
+                return None
+            raise
+
     def profile(self, cookie: str, merchant_id: str) -> dict[str, Any] | None:
         try:
             return self._get(
