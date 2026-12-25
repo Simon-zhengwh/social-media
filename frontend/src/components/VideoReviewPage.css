@@ -1305,42 +1305,18 @@
 }
 
 .vr-empty-title {
-  margin: 0 0 14px;
+  margin: 0 0 8px;
   font-size: 13px;
   font-weight: 600;
   color: #9ca3af;
 }
 
-.vr-guide-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.vr-empty-hint {
   margin: 0;
-  padding: 0;
-  list-style: none;
-  text-align: left;
+  max-width: 260px;
   font-size: 12.5px;
-  color: #4b5563;
-}
-
-.vr-guide-steps li {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.vr-guide-steps li span {
-  flex: 0 0 20px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #f3f4f6;
-  color: #374151;
-  font-size: 11px;
-  font-weight: 700;
+  line-height: 1.55;
+  color: #6b7280;
 }
 
 .vr-fb-list {
@@ -1603,6 +1579,12 @@
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 
+.vr-draft-chip.is-point {
+  border-color: #111827;
+  background: #111827;
+  color: #fff;
+}
+
 .vr-draft-chip.is-range {
   border-color: #ddd6fe;
   background: #f5f3ff;
@@ -1616,7 +1598,7 @@
 }
 
 .vr-draft-chip-label {
-  padding: 2px 5px 2px 6px;
+  padding: 2px 5px 2px 7px;
   border: none;
   background: transparent;
   color: inherit;
@@ -1634,7 +1616,7 @@
   border: none;
   background: transparent;
   color: inherit;
-  opacity: 0.72;
+  opacity: 0.78;
   font-size: 12px;
   line-height: 1;
   cursor: pointer;
@@ -1642,10 +1624,6 @@
 
 .vr-draft-chip-del:hover {
   opacity: 1;
-  background: rgba(0, 0, 0, 0.08);
-}
-
-.vr-draft-chip.is-active .vr-draft-chip-del:hover {
   background: rgba(255, 255, 255, 0.2);
 }
 

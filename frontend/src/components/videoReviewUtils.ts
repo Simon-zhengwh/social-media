@@ -1,12 +1,10 @@
 import type { VideoReviewFeedback, VideoReviewSegment } from '../types'
 
-export const MAX_FEEDBACK_SEGMENTS = 20
+export const MAX_FEEDBACK_SEGMENTS = 1
 
-export type DraftSegment = {
-  id: string
-  start: number
-  end: number | null
-}
+export type DraftAnchor =
+  | { kind: 'point'; start: number; end: null }
+  | { kind: 'range'; start: number; end: number }
 
 export type PendingMediaAction =
   | { kind: 'autoplay' }
@@ -142,83 +140,50 @@ export function compareFeedbackOrder(
 export function isRangeFeedback(
   fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'end_sec' | 'segments' | 'is_overall'>,
 ): boolean {
-  if (isOverallFeedback(fb)) return false
-  if (Array.isArray(fb.segments) && fb.segments.length > 0) {
-    return fb.segments.some((seg) => isRangeSegment(seg))
-  }
-  return fb.timestamp_sec != null && fb.end_sec != null && fb.end_sec > fb.timestamp_sec
+  const segs = getFeedbackSegments(fb)
+  return segs.length === 1 && isRangeSegment(segs[0])
 }
 
-export function sortSegments<T extends { start_sec: number; end_sec: number | null }>(
-  segments: T[],
-): T[] {
-  return [...segments].sort((a, b) => {
-    if (a.start_sec !== b.start_sec) return a.start_sec - b.start_sec
-    const aHasEnd = a.end_sec != null ? 1 : 0
-    const bHasEnd = b.end_sec != null ? 1 : 0
-    if (aHasEnd !== bHasEnd) return aHasEnd - bHasEnd
-    return (a.end_sec ?? 0) - (b.end_sec ?? 0)
+/**
+ * Normalize legacy multi-segment records into a single anchor (range-first),
+ * mirroring backend `collapse_legacy_segments`.
+ */
+export function collapseLegacySegments(segments: VideoReviewSegment[]): VideoReviewSegment[] {
+  const sanitized: VideoReviewSegment[] = segments.map((seg) => {
+    const start = roundTenth(seg.start_sec)
+    const end = seg.end_sec != null ? roundTenth(seg.end_sec) : null
+    return {
+      start_sec: start,
+      end_sec: end != null && end > start ? end : null,
+    }
   })
-}
 
-export function sortDraftSegments(segments: DraftSegment[]): DraftSegment[] {
-  return [...segments].sort((a, b) => {
-    if (a.start !== b.start) return a.start - b.start
-    const aHasEnd = a.end != null ? 1 : 0
-    const bHasEnd = b.end != null ? 1 : 0
-    if (aHasEnd !== bHasEnd) return aHasEnd - bHasEnd
-    return (a.end ?? 0) - (b.end ?? 0)
-  })
-}
+  if (sanitized.length <= 1) return sanitized
 
-export type AppendPointResult =
-  | { status: 'added'; sec: number; segments: DraftSegment[]; activeId: string }
-  | { status: 'duplicate'; sec: number; segments: DraftSegment[]; activeId: string }
-  | { status: 'limit'; sec: number; segments: DraftSegment[]; activeId: string | null }
+  const ranges = sanitized.filter((seg) => isRangeSegment(seg))
+  if (ranges.length === 1) {
+    return [{ start_sec: ranges[0].start_sec, end_sec: ranges[0].end_sec }]
+  }
+  if (ranges.length > 1) {
+    const minStart = Math.min(...ranges.map((r) => r.start_sec))
+    const maxEnd = Math.max(...ranges.map((r) => r.end_sec ?? r.start_sec))
+    return [{ start_sec: minStart, end_sec: maxEnd > minStart ? maxEnd : null }]
+  }
 
-export function appendDraftPoint(
-  existing: DraftSegment[],
-  rawSec: number,
-  duration: number,
-  newId: string,
-  opts?: { maxSegments?: number; replaceTransientSec?: number | null },
-): AppendPointResult {
-  const maxSegments = opts?.maxSegments ?? MAX_FEEDBACK_SEGMENTS
-  const sec = clampTime(rawSec, duration)
-  const replaceSec = opts?.replaceTransientSec
-  if (
-    replaceSec != null &&
-    existing.length === 1 &&
-    existing[0].end == null &&
-    existing[0].start === replaceSec
-  ) {
-    const updated: DraftSegment = { ...existing[0], start: sec, end: null }
-    return { status: 'added', sec, segments: [updated], activeId: updated.id }
+  const starts = sanitized.map((seg) => seg.start_sec)
+  const minStart = Math.min(...starts)
+  const maxStart = Math.max(...starts)
+  if (maxStart > minStart) {
+    return [{ start_sec: minStart, end_sec: maxStart }]
   }
-  const duplicate = existing.find((seg) => seg.end == null && seg.start === sec)
-  if (duplicate) {
-    return { status: 'duplicate', sec, segments: existing, activeId: duplicate.id }
-  }
-  if (existing.length >= maxSegments) {
-    return { status: 'limit', sec, segments: existing, activeId: existing[0]?.id ?? null }
-  }
-  const next = sortDraftSegments([...existing, { id: newId, start: sec, end: null }])
-  return { status: 'added', sec, segments: next, activeId: newId }
+  return [{ start_sec: minStart, end_sec: null }]
 }
 
 export function getFeedbackSegments(
   fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'end_sec' | 'segments' | 'is_overall'>,
 ): VideoReviewSegment[] {
   if (Array.isArray(fb.segments) && fb.segments.length > 0) {
-    const normalized = fb.segments.map((seg) => {
-      const start = roundTenth(seg.start_sec)
-      const end = seg.end_sec != null ? roundTenth(seg.end_sec) : null
-      return {
-        start_sec: start,
-        end_sec: end != null && end > start ? end : null,
-      }
-    })
-    return sortSegments(normalized)
+    return collapseLegacySegments(fb.segments)
   }
   if (isOverallFeedback(fb)) {
     return []
@@ -228,95 +193,58 @@ export function getFeedbackSegments(
   return [{ start_sec: start, end_sec: end != null && end > start ? end : null }]
 }
 
-export function normalizeFeedbackSegmentsPayload(
-  draftSegments: DraftSegment[],
-  fallbackPointSec?: number | null,
-): VideoReviewSegment[] {
-  if (draftSegments.length === 0) {
-    if (fallbackPointSec == null) return []
-    return [{ start_sec: roundTenth(fallbackPointSec), end_sec: null }]
+export function setDraftPoint(rawSec: number, duration: number): DraftAnchor {
+  return {
+    kind: 'point',
+    start: clampTime(rawSec, duration),
+    end: null,
   }
-  const mapped = draftSegments.map((seg) => {
-    const start = roundTenth(seg.start)
-    const end = seg.end != null ? roundTenth(seg.end) : null
-    return {
-      start_sec: start,
-      end_sec: end != null && end > start ? end : null,
-    }
-  })
-  return sortSegments(mapped).slice(0, MAX_FEEDBACK_SEGMENTS)
 }
 
-export function findAvailableRangeAt(
+export function setDraftRange(
+  startSec: number,
+  endSec: number,
+  duration: number,
+): DraftAnchor | null {
+  const s = clampTime(Math.min(startSec, endSec), duration)
+  const e = clampTime(Math.max(startSec, endSec), duration)
+  if (e <= s) return null
+  return {
+    kind: 'range',
+    start: s,
+    end: e,
+  }
+}
+
+export function createDefaultRangeAt(
   playhead: number,
   duration: number,
-  existing: Array<Pick<DraftSegment, 'start' | 'end'>>,
   defaultSpan = 2.0,
-  minSpan = 0.4,
-): { start: number; end: number } | null {
+  minSpan = 0.2,
+): DraftAnchor | null {
   if (!Number.isFinite(duration) || duration <= 0) return null
   const dur = roundTenth(duration)
   const span = Math.min(defaultSpan, Math.max(minSpan, dur))
-  const pad = 0.1
-
-  const occupied = existing
-    .filter((seg): seg is { start: number; end: number } => seg.end != null && seg.end > seg.start)
-    .map((seg) => ({ start: Math.max(0, seg.start - pad), end: Math.min(dur, seg.end + pad) }))
-    .sort((a, b) => a.start - b.start || a.end - b.end)
-
-  // Merge overlapping occupied intervals
-  const merged: Array<{ start: number; end: number }> = []
-  for (const interval of occupied) {
-    const last = merged[merged.length - 1]
-    if (last && interval.start <= last.end) {
-      last.end = Math.max(last.end, interval.end)
-    } else {
-      merged.push({ ...interval })
-    }
-  }
-
-  // Compute free gaps
-  const gaps: Array<{ start: number; end: number }> = []
-  let cursor = 0
-  for (const busy of merged) {
-    if (busy.start > cursor) {
-      gaps.push({ start: roundTenth(cursor), end: roundTenth(busy.start) })
-    }
-    cursor = Math.max(cursor, busy.end)
-  }
-  if (cursor < dur) {
-    gaps.push({ start: roundTenth(cursor), end: dur })
-  }
-
-  // First try placing directly at playhead if it doesn't overlap any existing range
   const target = clampTime(playhead, dur)
-  let idealStart = target
-  if (idealStart + span > dur) idealStart = roundTenth(Math.max(0, dur - span))
-  const idealEnd = clampTime(idealStart + span, dur)
-  const overlaps = merged.some((busy) => idealStart < busy.end && idealEnd > busy.start)
-  if (!overlaps && idealEnd > idealStart) {
-    return { start: idealStart, end: idealEnd }
+  let start = target
+  if (start + span > dur) {
+    start = roundTenth(Math.max(0, dur - span))
   }
+  const end = clampTime(start + span, dur)
+  if (end <= start) return null
+  return { kind: 'range', start, end }
+}
 
-  // Next look for the first gap at or after playhead that fits at least minSpan
-  const usable = gaps.filter((gap) => roundTenth(gap.end - gap.start) >= Math.min(minSpan, dur))
-  const afterGap = usable.find((gap) => gap.end - Math.max(gap.start, target) >= Math.min(minSpan, dur))
-  if (afterGap) {
-    const s = roundTenth(Math.max(afterGap.start, target))
-    const e = clampTime(Math.min(afterGap.end, s + span), dur)
-    if (e > s) return { start: s, end: e }
+export function normalizeFeedbackAnchorPayload(
+  anchor: DraftAnchor | null,
+): VideoReviewSegment[] {
+  if (!anchor) return []
+  const start = roundTenth(anchor.start)
+  if (anchor.kind === 'range') {
+    const end = roundTenth(anchor.end)
+    return [{ start_sec: start, end_sec: end > start ? end : null }]
   }
-
-  // Otherwise take the earliest usable gap on the timeline
-  if (usable.length > 0) {
-    const first = usable[0]
-    const s = roundTenth(first.start)
-    const e = clampTime(Math.min(first.end, s + span), dur)
-    if (e > s) return { start: s, end: e }
-  }
-
-  // Fallback when track is completely covered: place at playhead
-  return { start: idealStart, end: idealEnd }
+  return [{ start_sec: start, end_sec: null }]
 }
 
 export type PackedRangeFeedback = {

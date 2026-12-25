@@ -18,22 +18,20 @@ import type {
 import ConfirmDialog from './ConfirmDialog'
 import VideoReviewTimeline, { type TimeRange } from './VideoReviewTimeline'
 import {
-  appendDraftPoint,
   clampTime,
   compareFeedbackOrder,
-  findAvailableRangeAt,
+  createDefaultRangeAt,
   formatTime,
   formatTimeRange,
-  formatTimeRangeCompact,
   getFeedbackSegments,
   isOverallFeedback,
   isRangeSegment,
-  MAX_FEEDBACK_SEGMENTS,
-  normalizeFeedbackSegmentsPayload,
+  normalizeFeedbackAnchorPayload,
   resolvePendingMediaAction,
   roundTenth,
-  sortDraftSegments,
-  type DraftSegment,
+  setDraftPoint,
+  setDraftRange,
+  type DraftAnchor,
   type PendingMediaAction,
 } from './videoReviewUtils'
 import './VideoReviewPage.css'
@@ -256,31 +254,19 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const [pulseState, setPulseState] = useState<'play' | 'pause' | null>(null)
   const pulseTimerRef = useRef<number | null>(null)
 
-  // Timeline selection & highlighting
-  const segmentSeqRef = useRef(0)
-  const [draftSegments, setDraftSegments] = useState<DraftSegment[]>([])
-  const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null)
+  // Timeline selection & highlighting (mutually exclusive single anchor: overall / single point / single range)
+  const [draftAnchor, setDraftAnchor] = useState<DraftAnchor | null>(null)
   const [previewLoopRange, setPreviewLoopRange] = useState<TimeRange | null>(null)
   const [loopRange, setLoopRange] = useState(false)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
   const [hoveredFeedbackId, setHoveredFeedbackId] = useState<string | null>(null)
 
-  const nextSegmentId = useCallback(() => {
-    segmentSeqRef.current += 1
-    return `seg_${Date.now().toString(36)}_${segmentSeqRef.current}`
-  }, [])
-
-  const activeDraftSegment = useMemo(
-    () => draftSegments.find((seg) => seg.id === activeSegmentId) ?? draftSegments[0] ?? null,
-    [draftSegments, activeSegmentId],
-  )
-
   const activeLoopRange: TimeRange | null = useMemo(() => {
-    if (activeDraftSegment && activeDraftSegment.end != null && activeDraftSegment.end > activeDraftSegment.start) {
-      return { start: activeDraftSegment.start, end: activeDraftSegment.end }
+    if (draftAnchor?.kind === 'range') {
+      return { start: draftAnchor.start, end: draftAnchor.end }
     }
     return previewLoopRange
-  }, [activeDraftSegment, previewLoopRange])
+  }, [draftAnchor, previewLoopRange])
 
   // Composer state
   const [guestName, setGuestName] = useState(() => {
@@ -529,8 +515,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const resetPlayerForSwitch = (nextDuration = 0) => {
     setIsPlaying(false)
     setCurrentTime(0)
-    setDraftSegments([])
-    setActiveSegmentId(null)
+    setDraftAnchor(null)
     setPreviewLoopRange(null)
     setLoopRange(false)
     setHighlightedId(null)
@@ -646,62 +631,52 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     setCurrentTime(t)
   }
 
-  const handleAddRange = useCallback(
+  const handleSelectRange = useCallback(
     (start: number, end: number) => {
       if (effectiveDuration <= 0) return
-      const s = clampTime(Math.min(start, end), effectiveDuration)
-      const e = clampTime(Math.max(start, end), effectiveDuration)
-      if (e <= s) return
-      if (draftSegments.length >= MAX_FEEDBACK_SEGMENTS) {
-        showToast(`单条意见最多支持 ${MAX_FEEDBACK_SEGMENTS} 个时间段`)
-        return
-      }
-      const id = nextSegmentId()
-      setDraftSegments((prev) => sortDraftSegments([...prev, { id, start: s, end: e }]))
-      setActiveSegmentId(id)
+      const next = setDraftRange(start, end, effectiveDuration)
+      if (!next) return
+      setDraftAnchor(next)
       setPreviewLoopRange(null)
+      setHighlightedId(null)
     },
-    [effectiveDuration, draftSegments.length, nextSegmentId, showToast],
+    [effectiveDuration],
   )
 
-  const handleAddRangeAtPlayhead = useCallback(() => {
+  const handleToggleRangeAtPlayhead = useCallback(() => {
     if (effectiveDuration <= 0) return
-    if (draftSegments.length >= MAX_FEEDBACK_SEGMENTS) {
-      showToast(`单条意见最多支持 ${MAX_FEEDBACK_SEGMENTS} 个时间段`)
+    if (
+      draftAnchor?.kind === 'range' &&
+      currentTime >= draftAnchor.start &&
+      currentTime <= draftAnchor.end
+    ) {
+      const point = setDraftPoint(currentTime, effectiveDuration)
+      setDraftAnchor(point)
+      setPreviewLoopRange(null)
+      setLoopRange(false)
+      setHighlightedId(null)
       return
     }
-    const slot = findAvailableRangeAt(currentTime, effectiveDuration, draftSegments, 2.0)
-    if (!slot) return
-    const id = nextSegmentId()
-    setDraftSegments((prev) => sortDraftSegments([...prev, { id, start: slot.start, end: slot.end }]))
-    setActiveSegmentId(id)
+    const next = createDefaultRangeAt(currentTime, effectiveDuration, 2.0)
+    if (!next) return
+    setDraftAnchor(next)
     setPreviewLoopRange(null)
-    seekTo(slot.start)
-  }, [effectiveDuration, draftSegments, currentTime, nextSegmentId, showToast, seekTo])
+    setHighlightedId(null)
+    seekTo(next.start)
+  }, [effectiveDuration, draftAnchor, currentTime, seekTo])
 
   const markPointAndFocus = useCallback(
-    (rawSec: number, opts?: { replaceTransientSec?: number | null }) => {
+    (rawSec: number) => {
       if (effectiveDuration <= 0) return
-      const result = appendDraftPoint(draftSegments, rawSec, effectiveDuration, nextSegmentId(), {
-        replaceTransientSec: opts?.replaceTransientSec ?? null,
-      })
-      if (result.status === 'limit') {
-        showToast(`单条意见最多支持 ${MAX_FEEDBACK_SEGMENTS} 个时间段`)
-      } else {
-        setDraftSegments(result.segments)
-        setActiveSegmentId(result.activeId)
-        setPreviewLoopRange(null)
-        setLoopRange(false)
-        setHighlightedId(null)
-        showToast(
-          result.status === 'duplicate'
-            ? `已包含 ${formatTime(result.sec)}`
-            : `已标记 ${formatTime(result.sec)}`,
-        )
-      }
+      const next = setDraftPoint(rawSec, effectiveDuration)
+      setDraftAnchor(next)
+      setPreviewLoopRange(null)
+      setLoopRange(false)
+      setHighlightedId(null)
+      showToast(`已标记 ${formatTime(next.start)}`)
       commentRef.current?.focus()
     },
-    [effectiveDuration, draftSegments, nextSegmentId, showToast],
+    [effectiveDuration, showToast],
   )
 
   const handleStageDoubleClick = useCallback(
@@ -726,7 +701,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   )
 
   const handleTimelineDoubleClick = useCallback(
-    (sec: number, opts?: { replaceSec?: number | null }) => {
+    (sec: number) => {
       if (effectiveDuration <= 0) return
       pendingMediaActionRef.current = null
       const el = videoRef.current
@@ -735,87 +710,31 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       }
       setIsPlaying(false)
       seekTo(sec)
-      markPointAndFocus(sec, { replaceTransientSec: opts?.replaceSec ?? null })
+      markPointAndFocus(sec)
     },
     [effectiveDuration, seekTo, markPointAndFocus],
   )
 
-  const handleAddPointAtPlayhead = useCallback(() => {
+  const handleMarkPointAtPlayhead = useCallback(() => {
     if (effectiveDuration <= 0) return
-    const result = appendDraftPoint(draftSegments, currentTime, effectiveDuration, nextSegmentId())
-    if (result.status === 'duplicate') {
-      showToast(`已包含 ${formatTime(result.sec)}`)
-      return
+    pendingMediaActionRef.current = null
+    const el = videoRef.current
+    if (el && !el.paused) {
+      el.pause()
     }
-    if (result.status === 'limit') {
-      showToast(`单条意见最多支持 ${MAX_FEEDBACK_SEGMENTS} 个时间段`)
-      return
-    }
-    setDraftSegments(result.segments)
-    setActiveSegmentId(result.activeId)
+    setIsPlaying(false)
+    const rawSec = el && Number.isFinite(el.currentTime) ? el.currentTime : currentTime
+    markPointAndFocus(rawSec)
+  }, [effectiveDuration, currentTime, markPointAndFocus])
+
+  const handleUpdateAnchor = useCallback((next: DraftAnchor) => {
+    setDraftAnchor(next)
     setPreviewLoopRange(null)
-    setLoopRange(false)
-  }, [effectiveDuration, draftSegments, currentTime, nextSegmentId, showToast])
+    if (next.kind === 'point') setLoopRange(false)
+  }, [])
 
-  const handleSelectPointOnTimeline = useCallback(
-    (sec: number) => {
-      if (effectiveDuration <= 0) return
-      const clamped = clampTime(sec, effectiveDuration)
-      const id = nextSegmentId()
-      setDraftSegments([{ id, start: clamped, end: null }])
-      setActiveSegmentId(id)
-      setPreviewLoopRange(null)
-      setLoopRange(false)
-      setHighlightedId(null)
-    },
-    [effectiveDuration, nextSegmentId],
-  )
-
-  const handleUpdateSegment = useCallback(
-    (id: string, start: number, end: number | null) => {
-      setDraftSegments((prev) =>
-        sortDraftSegments(prev.map((seg) => (seg.id === id ? { ...seg, start, end } : seg))),
-      )
-      setActiveSegmentId(id)
-      setPreviewLoopRange(null)
-    },
-    [],
-  )
-
-  const handleActivateSegment = useCallback(
-    (id: string, seek = true) => {
-      const target = draftSegments.find((seg) => seg.id === id)
-      if (!target) return
-      setActiveSegmentId(id)
-      setPreviewLoopRange(null)
-      if (target.end == null) setLoopRange(false)
-      if (seek) {
-        seekTo(target.start)
-      }
-    },
-    [draftSegments, seekTo],
-  )
-
-  const handleRemoveSegment = useCallback(
-    (id: string) => {
-      setDraftSegments((prev) => {
-        const next = prev.filter((seg) => seg.id !== id)
-        if (next.length === 0) {
-          setActiveSegmentId(null)
-          setLoopRange(false)
-        } else if (activeSegmentId === id) {
-          setActiveSegmentId(next[0].id)
-          if (next[0].end == null) setLoopRange(false)
-        }
-        return next
-      })
-    },
-    [activeSegmentId],
-  )
-
-  const handleClearSegments = useCallback(() => {
-    setDraftSegments([])
-    setActiveSegmentId(null)
+  const handleClearAnchor = useCallback(() => {
+    setDraftAnchor(null)
     setLoopRange(false)
   }, [])
 
@@ -893,7 +812,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       showToast('请先填写你的昵称，或去 AM 登录')
       return
     }
-    const segmentsPayload = normalizeFeedbackSegmentsPayload(draftSegments)
+    const segmentsPayload = normalizeFeedbackAnchorPayload(draftAnchor)
     const firstSeg = segmentsPayload[0] ?? null
     setSubmitting(true)
     try {
@@ -910,19 +829,16 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       setComment('')
       setSelectedTags([])
       setTagsExpanded(false)
-      setDraftSegments([])
-      setActiveSegmentId(null)
+      setDraftAnchor(null)
       setPreviewLoopRange(null)
       setLoopRange(false)
       setHighlightedId(created.id)
       showToast(
         segmentsPayload.length === 0
           ? '已添加全篇意见'
-          : segmentsPayload.length > 1
-            ? `已添加 ${segmentsPayload.length} 处意见`
-            : firstSeg?.end_sec != null
-              ? '已添加区间意见'
-              : '已添加打点意见',
+          : firstSeg?.end_sec != null
+            ? '已添加区间意见'
+            : '已添加打点意见',
       )
       await refreshAfterMutation()
       window.setTimeout(() => {
@@ -967,11 +883,9 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   }
 
   const composerPlaceholder =
-    draftSegments.length > 1
-      ? `针对已选 ${draftSegments.length} 处写同一条意见，Enter 发送…`
-      : activeDraftSegment
-        ? `在 ${formatTimeRange(activeDraftSegment.start, activeDraftSegment.end)} 写意见，Enter 发送…`
-        : '输入全篇修改意见，Enter 发送（点轨道/拖选可指定时间）…'
+    draftAnchor == null
+      ? '输入全篇修改意见，Enter 发送…'
+      : `在 ${formatTimeRange(draftAnchor.start, draftAnchor.end)} 写意见，Enter 发送…`
 
   const avatarLetter = viewer.authenticated
     ? (viewer.user_name.trim()[0] ?? '我').toUpperCase()
@@ -1287,17 +1201,17 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
               </span>
               <button
                 type="button"
-                className={`vr-ctrl-pill${draftSegments.length > 0 ? ' is-active' : ''}`}
-                onClick={handleAddRangeAtPlayhead}
+                className={`vr-ctrl-pill${draftAnchor?.kind === 'range' ? ' is-active' : ''}`}
+                onClick={handleToggleRangeAtPlayhead}
                 disabled={effectiveDuration <= 0}
                 title={
-                  draftSegments.length > 0
-                    ? '在当前播放头再追加一段 2s 选区'
-                    : '在当前播放头开启 2s 区间选择'
+                  draftAnchor?.kind === 'range'
+                    ? '当前已选区间，点击可切回单点或按当前位置重选'
+                    : '在当前播放头选取 2s 区间'
                 }
               >
                 <RangeIcon />
-                <span>{draftSegments.length > 0 ? '+ 再选一段' : '选区间'}</span>
+                <span>选区间</span>
               </button>
               {activeLoopRange ? (
                 <button
@@ -1342,20 +1256,16 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
           <VideoReviewTimeline
             duration={effectiveDuration}
             currentTime={currentTime}
-            segments={draftSegments}
-            activeSegmentId={activeSegmentId}
+            anchor={draftAnchor}
             feedback={itemFeedback}
             highlightedId={highlightedId}
             hoveredFeedbackId={hoveredFeedbackId}
             disabled={effectiveDuration <= 0}
             onSeek={(sec, opts) => seekTo(sec, opts)}
-            onSelectPoint={handleSelectPointOnTimeline}
             onDoubleClickPoint={handleTimelineDoubleClick}
-            onActivateSegment={handleActivateSegment}
-            onAddRange={handleAddRange}
-            onUpdateSegment={handleUpdateSegment}
-            onRemoveSegment={handleRemoveSegment}
-            onClearSegments={handleClearSegments}
+            onSelectRange={handleSelectRange}
+            onUpdateAnchor={handleUpdateAnchor}
+            onClearAnchor={handleClearAnchor}
             onHoverFeedback={setHoveredFeedbackId}
             onFeedbackSegmentClick={handleFeedbackSegmentClick}
           />
@@ -1388,16 +1298,14 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
             {filteredFeedback.length === 0 ? (
               <div className="vr-empty-guide">
                 <p className="vr-empty-title">还没有意见</p>
-                <ol className="vr-guide-steps">
-                  <li><span>1</span>直接写全篇意见，或点轨道/拖选指定时间</li>
-                  <li><span>2</span>按 Enter 直接发送</li>
-                </ol>
+                <p className="vr-empty-hint">双击画面/轨道标当前秒，拖拽轨道选区间，不选直接发全篇</p>
               </div>
             ) : (
               <ul className="vr-fb-list">
                 {filteredFeedback.map((fb) => {
                   const overall = isOverallFeedback(fb)
-                  const segs = getFeedbackSegments(fb)
+                  const anchorSeg = getFeedbackSegments(fb)[0] ?? null
+                  const isSegRange = anchorSeg ? isRangeSegment(anchorSeg) : false
                   const isResolved = fb.status === 'resolved'
                   const isRule = fb.scope === 'long_term_rule'
                   const isLinked = highlightedId === fb.id || hoveredFeedbackId === fb.id
@@ -1414,26 +1322,18 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
                       }
                     >
                       <div className="vr-fb-row-top">
-                        {overall || segs.length === 0 ? (
+                        {overall || !anchorSeg ? (
                           <span className={`vr-fb-overall${isRule ? ' is-rule' : ''}`}>全篇</span>
                         ) : (
-                          <div className="vr-fb-tc-group">
-                            {segs.map((seg, idx) => {
-                              const isSegRange = isRangeSegment(seg)
-                              return (
-                                <button
-                                  key={`${fb.id}-tc-${idx}`}
-                                  type="button"
-                                  className={`vr-fb-tc${isSegRange ? ' is-range' : ''}${isRule ? ' is-rule' : ''}`}
-                                  title={isSegRange ? '跳转并设为可循环预览区间' : '跳转到该时间点'}
-                                  onClick={() => handleFeedbackSegmentClick(fb, seg)}
-                                >
-                                  {isSegRange ? '↔ ' : '● '}
-                                  {formatTimeRangeCompact(seg.start_sec, seg.end_sec)}
-                                </button>
-                              )
-                            })}
-                          </div>
+                          <button
+                            type="button"
+                            className={`vr-fb-tc${isSegRange ? ' is-range' : ''}${isRule ? ' is-rule' : ''}`}
+                            title={isSegRange ? '跳转并设为可循环预览区间' : '跳转到该时间点'}
+                            onClick={() => handleFeedbackSegmentClick(fb, anchorSeg)}
+                          >
+                            {isSegRange ? '↔ ' : '● '}
+                            {formatTimeRange(anchorSeg.start_sec, anchorSeg.end_sec)}
+                          </button>
                         )}
                         <strong className="vr-fb-author">
                           {fb.author_name}
@@ -1484,86 +1384,60 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
 
           <form className="vr-composer" onSubmit={(event) => void handleSubmitFeedback(event)}>
             <div className="vr-composer-top">
-              <div className="vr-anchor-group">
-                {draftSegments.length === 0 ? (
+              <div className="vr-anchor-group" aria-label="当前时间锚点">
+                {draftAnchor == null ? (
                   <>
                     <span className="vr-anchor-pill is-overall">全篇</span>
                     <button
                       type="button"
                       className="vr-anchor-action"
                       disabled={effectiveDuration <= 0}
-                      onClick={handleAddPointAtPlayhead}
+                      onClick={handleMarkPointAtPlayhead}
                       title="标记当前播放秒数"
                     >
-                      + 标记当前秒
-                    </button>
-                    <button
-                      type="button"
-                      className="vr-anchor-action"
-                      disabled={effectiveDuration <= 0}
-                      onClick={handleAddRangeAtPlayhead}
-                    >
-                      设区间
+                      标当前秒
                     </button>
                   </>
+                ) : draftAnchor.kind === 'point' ? (
+                  <span className="vr-draft-chip is-point">
+                    <button
+                      type="button"
+                      className="vr-draft-chip-label"
+                      onClick={() => seekTo(draftAnchor.start)}
+                      title="跳转到该时间点"
+                    >
+                      ● {formatTime(draftAnchor.start)}
+                    </button>
+                    <button
+                      type="button"
+                      className="vr-draft-chip-del"
+                      aria-label="清除时间点，切回全篇"
+                      title="切回全篇"
+                      onClick={handleClearAnchor}
+                    >
+                      ×
+                    </button>
+                  </span>
                 ) : (
-                  <div className="vr-draft-chips" aria-label="已选时间段">
-                    {draftSegments.map((seg) => {
-                      const isSegRange = seg.end != null && seg.end > seg.start
-                      const isActive = seg.id === activeDraftSegment?.id
-                      return (
-                        <span
-                          key={seg.id}
-                          className={`vr-draft-chip${isSegRange ? ' is-range' : ''}${
-                            isActive ? ' is-active' : ''
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            className="vr-draft-chip-label"
-                            onClick={() => handleActivateSegment(seg.id, true)}
-                            title="跳转到该时间段并激活轨道把手"
-                          >
-                            {isSegRange ? '↔ ' : '● '}
-                            {formatTimeRangeCompact(seg.start, seg.end)}
-                          </button>
-                          <button
-                            type="button"
-                            className="vr-draft-chip-del"
-                            aria-label={`移除 ${formatTimeRangeCompact(seg.start, seg.end)}`}
-                            onClick={() => handleRemoveSegment(seg.id)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      )
-                    })}
+                  <span className="vr-draft-chip is-range is-active">
                     <button
                       type="button"
-                      className="vr-anchor-action is-chip"
-                      disabled={effectiveDuration <= 0}
-                      onClick={handleAddPointAtPlayhead}
-                      title="将当前播放头时刻加入多选"
+                      className="vr-draft-chip-label"
+                      onClick={() => seekTo(draftAnchor.start)}
+                      title="跳转到区间起点"
                     >
-                      + 加此秒
+                      ↔ {formatTimeRange(draftAnchor.start, draftAnchor.end)}
                     </button>
                     <button
                       type="button"
-                      className="vr-anchor-action is-chip"
-                      disabled={effectiveDuration <= 0}
-                      onClick={handleAddRangeAtPlayhead}
-                      title="在当前播放头再添加一段 2s 选区"
+                      className="vr-draft-chip-del"
+                      aria-label="清除时间区间，切回全篇"
+                      title="切回全篇"
+                      onClick={handleClearAnchor}
                     >
-                      + 加区间
+                      ×
                     </button>
-                    <button
-                      type="button"
-                      className="vr-anchor-action is-chip is-clear"
-                      onClick={handleClearSegments}
-                    >
-                      清空
-                    </button>
-                  </div>
+                  </span>
                 )}
               </div>
 

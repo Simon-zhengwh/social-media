@@ -18,7 +18,7 @@ ALLOWED_BATCH_STATUSES = frozenset({"open", "approved", "archived"})
 ALLOWED_FEEDBACK_SCOPES = frozenset({"this_video", "long_term_rule"})
 ALLOWED_FEEDBACK_STATUSES = frozenset({"open", "resolved", "wontfix"})
 ALLOWED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".webm"})
-MAX_FEEDBACK_SEGMENTS = 20
+MAX_FEEDBACK_SEGMENTS = 1
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
 ITEM_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$")
 
@@ -218,7 +218,7 @@ def _validate_segments(
         raise VideoReviewError(
             400,
             "too_many_segments",
-            f"单条意见最多支持 {MAX_FEEDBACK_SEGMENTS} 个时间段",
+            "一条评论只能选择全篇、单个时间点或单个时间区间",
         )
     normalized: list[dict[str, float | None]] = []
     for raw in raw_segments:
@@ -236,6 +236,57 @@ def _validate_segments(
         )
     normalized.sort(key=_segment_sort_key)
     return normalized
+
+
+def collapse_legacy_segments(
+    segments: list[dict[str, float | None]],
+) -> list[dict[str, float | None]]:
+    """Normalize legacy multi-segment records into a single anchor (range-first)."""
+    if len(segments) <= 1:
+        return [
+            {
+                "start_sec": max(0.0, round(float(seg.get("start_sec") or 0.0), 1)),
+                "end_sec": (
+                    round(float(seg["end_sec"]), 1)
+                    if seg.get("end_sec") is not None
+                    and round(float(seg["end_sec"]), 1)
+                    > max(0.0, round(float(seg.get("start_sec") or 0.0), 1))
+                    else None
+                ),
+            }
+            for seg in segments
+        ]
+
+    sanitized: list[dict[str, float | None]] = []
+    for seg in segments:
+        start_sec = max(0.0, round(float(seg.get("start_sec") or 0.0), 1))
+        raw_end = seg.get("end_sec")
+        end_sec: float | None = None
+        if raw_end is not None:
+            candidate = round(float(raw_end), 1)
+            if candidate > start_sec:
+                end_sec = candidate
+        sanitized.append({"start_sec": start_sec, "end_sec": end_sec})
+
+    ranges = [
+        seg for seg in sanitized if seg["end_sec"] is not None and seg["end_sec"] > seg["start_sec"]
+    ]
+    if len(ranges) == 1:
+        return [{"start_sec": ranges[0]["start_sec"], "end_sec": ranges[0]["end_sec"]}]
+    if len(ranges) > 1:
+        return [
+            {
+                "start_sec": min(float(r["start_sec"] or 0.0) for r in ranges),
+                "end_sec": max(float(r["end_sec"] or 0.0) for r in ranges),
+            }
+        ]
+
+    starts = [float(seg["start_sec"] or 0.0) for seg in sanitized]
+    min_start = min(starts)
+    max_start = max(starts)
+    if max_start > min_start:
+        return [{"start_sec": min_start, "end_sec": max_start}]
+    return [{"start_sec": min_start, "end_sec": None}]
 
 
 def _normalize_persisted_segments(doc: dict[str, Any]) -> list[dict[str, float | None]]:
@@ -264,7 +315,7 @@ def _normalize_persisted_segments(doc: dict[str, Any]) -> list[dict[str, float |
             parsed.append({"start_sec": start_sec, "end_sec": end_sec})
         if parsed:
             parsed.sort(key=_segment_sort_key)
-            return parsed
+            return collapse_legacy_segments(parsed)
 
     raw_ts = doc.get("timestamp_sec")
     if raw_ts is None:
@@ -1043,8 +1094,9 @@ def update_feedback(db: Any, feedback_id: str, payload: dict[str, Any]) -> dict[
         if payload.get("timestamp_sec") is not None:
             updates["timestamp_sec"] = max(0.0, round(float(payload["timestamp_sec"]), 1))
         if "end_sec" in payload or "timestamp_sec" in updates:
-            existing_raw_ts = doc.get("timestamp_sec")
-            if "timestamp_sec" not in updates and existing_raw_ts is None:
+            existing_segments = _normalize_persisted_segments(doc)
+            existing_anchor = existing_segments[0] if existing_segments else None
+            if "timestamp_sec" not in updates and existing_anchor is None:
                 if payload.get("end_sec") is not None:
                     raise VideoReviewError(400, "invalid_time_range", "全篇意见设置区间需同时提供开始时间")
                 updates["segments"] = []
@@ -1052,35 +1104,27 @@ def update_feedback(db: Any, feedback_id: str, payload: dict[str, Any]) -> dict[
                 updates["end_sec"] = None
             else:
                 effective_start = float(
-                    updates.get("timestamp_sec", round(float(existing_raw_ts or 0.0), 1))
+                    updates.get(
+                        "timestamp_sec",
+                        existing_anchor["start_sec"] if existing_anchor is not None else 0.0,
+                    )
                 )
                 if "end_sec" in payload:
                     effective_end = _validate_end_sec(
                         effective_start, payload.get("end_sec"), duration_sec
                     )
                 else:
-                    existing_end = doc.get("end_sec")
+                    existing_end = existing_anchor["end_sec"] if existing_anchor is not None else None
                     effective_end = (
                         round(float(existing_end), 1)
                         if existing_end is not None and round(float(existing_end), 1) > effective_start
                         else None
                     )
-                existing_segments = _normalize_persisted_segments(doc)
-                if len(existing_segments) > 1:
-                    updated_segments = [
-                        {"start_sec": effective_start, "end_sec": effective_end},
-                        *existing_segments[1:],
-                    ]
-                    updated_segments.sort(key=_segment_sort_key)
-                    updates["segments"] = updated_segments
-                    updates["timestamp_sec"] = float(updated_segments[0]["start_sec"] or 0.0)
-                    updates["end_sec"] = updated_segments[0]["end_sec"]
-                else:
-                    updates["timestamp_sec"] = effective_start
-                    updates["end_sec"] = effective_end
-                    updates["segments"] = [
-                        {"start_sec": effective_start, "end_sec": effective_end}
-                    ]
+                updates["timestamp_sec"] = effective_start
+                updates["end_sec"] = effective_end
+                updates["segments"] = [
+                    {"start_sec": effective_start, "end_sec": effective_end}
+                ]
     db[FEEDBACK_COLLECTION].update_one({"_id": doc["_id"]}, {"$set": updates})
     refreshed = db[FEEDBACK_COLLECTION].find_one({"_id": doc["_id"]})
     return _serialize_feedback(refreshed or {**doc, **updates})

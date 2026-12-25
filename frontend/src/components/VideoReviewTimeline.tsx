@@ -7,12 +7,10 @@ import {
   clampTime,
   formatTime,
   formatTimeRange,
-  formatTimeRangeCompact,
-  getFeedbackSegments,
   packRangeFeedback,
   roundTenth,
   unpackPointFeedback,
-  type DraftSegment,
+  type DraftAnchor,
 } from './videoReviewUtils'
 
 export type TimeRange = {
@@ -23,20 +21,16 @@ export type TimeRange = {
 type Props = {
   duration: number
   currentTime: number
-  segments: DraftSegment[]
-  activeSegmentId: string | null
+  anchor: DraftAnchor | null
   feedback: VideoReviewFeedback[]
   highlightedId: string | null
   hoveredFeedbackId: string | null
   disabled?: boolean
   onSeek: (sec: number, opts?: { autoPlay?: boolean }) => void
-  onSelectPoint: (sec: number) => void
-  onDoubleClickPoint?: (sec: number, opts?: { replaceSec?: number | null }) => void
-  onActivateSegment: (id: string, seek?: boolean) => void
-  onAddRange: (start: number, end: number) => void
-  onUpdateSegment: (id: string, start: number, end: number | null) => void
-  onRemoveSegment: (id: string) => void
-  onClearSegments: () => void
+  onDoubleClickPoint?: (sec: number) => void
+  onSelectRange: (start: number, end: number) => void
+  onUpdateAnchor: (anchor: DraftAnchor) => void
+  onClearAnchor: () => void
   onHoverFeedback: (id: string | null) => void
   onFeedbackSegmentClick: (fb: VideoReviewFeedback, segment: VideoReviewSegment) => void
 }
@@ -52,19 +46,16 @@ type DragMode =
   | {
       kind: 'in'
       pointerId: number
-      segmentId: string
       fixedEnd: number
     }
   | {
       kind: 'out'
       pointerId: number
-      segmentId: string
       fixedStart: number
     }
   | {
       kind: 'move'
       pointerId: number
-      segmentId: string
       startX: number
       originSec: number
       origStart: number
@@ -74,7 +65,6 @@ type DragMode =
   | {
       kind: 'move-point'
       pointerId: number
-      segmentId: string
       startX: number
       origStart: number
       dragged: boolean
@@ -92,26 +82,21 @@ function toneClass(fb: VideoReviewFeedback): string {
 export default function VideoReviewTimeline({
   duration,
   currentTime,
-  segments,
-  activeSegmentId,
+  anchor,
   feedback,
   highlightedId,
   hoveredFeedbackId,
   disabled = false,
   onSeek,
-  onSelectPoint,
   onDoubleClickPoint,
-  onActivateSegment,
-  onAddRange,
-  onUpdateSegment,
-  onRemoveSegment,
-  onClearSegments,
+  onSelectRange,
+  onUpdateAnchor,
+  onClearAnchor,
   onHoverFeedback,
   onFeedbackSegmentClick,
 }: Props) {
   const trackRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<DragMode | null>(null)
-  const lastEmptyTrackClickRef = useRef<{ time: number; sec: number } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [previewRange, setPreviewRange] = useState<TimeRange | null>(null)
   const [hoveredEntry, setHoveredEntry] = useState<{
@@ -167,59 +152,51 @@ export default function VideoReviewTimeline({
 
   const handleHandleInDown = (
     event: ReactPointerEvent<HTMLButtonElement>,
-    seg: DraftSegment,
+    rangeEnd: number,
   ) => {
-    if (seg.end == null) return
-    onActivateSegment(seg.id, false)
     beginDrag(event, {
       kind: 'in',
       pointerId: event.pointerId,
-      segmentId: seg.id,
-      fixedEnd: seg.end,
+      fixedEnd: rangeEnd,
     })
   }
 
   const handleHandleOutDown = (
     event: ReactPointerEvent<HTMLButtonElement>,
-    seg: DraftSegment,
+    rangeStart: number,
   ) => {
-    if (seg.end == null) return
-    onActivateSegment(seg.id, false)
     beginDrag(event, {
       kind: 'out',
       pointerId: event.pointerId,
-      segmentId: seg.id,
-      fixedStart: seg.start,
+      fixedStart: rangeStart,
     })
   }
 
   const handleRangeBodyDown = (
     event: ReactPointerEvent<HTMLDivElement>,
-    seg: DraftSegment,
+    rangeStart: number,
+    rangeEnd: number,
   ) => {
-    if (seg.end == null) return
     beginDrag(event, {
       kind: 'move',
       pointerId: event.pointerId,
-      segmentId: seg.id,
       startX: event.clientX,
       originSec: clientXToSec(event.clientX),
-      origStart: seg.start,
-      origEnd: seg.end,
+      origStart: rangeStart,
+      origEnd: rangeEnd,
       dragged: false,
     })
   }
 
   const handlePointDown = (
     event: ReactPointerEvent<HTMLButtonElement>,
-    seg: DraftSegment,
+    pointSec: number,
   ) => {
     beginDrag(event, {
       kind: 'move-point',
       pointerId: event.pointerId,
-      segmentId: seg.id,
       startX: event.clientX,
-      origStart: seg.start,
+      origStart: pointSec,
       dragged: false,
     })
   }
@@ -244,14 +221,14 @@ export default function VideoReviewTimeline({
 
     if (active.kind === 'in') {
       const clampedStart = clampTime(Math.min(sec, active.fixedEnd - MIN_RANGE_SEC), safeDuration)
-      onUpdateSegment(active.segmentId, clampedStart, roundTenth(active.fixedEnd))
+      onUpdateAnchor({ kind: 'range', start: clampedStart, end: roundTenth(active.fixedEnd) })
       onSeek(clampedStart)
       return
     }
 
     if (active.kind === 'out') {
       const clampedEnd = clampTime(Math.max(sec, active.fixedStart + MIN_RANGE_SEC), safeDuration)
-      onUpdateSegment(active.segmentId, roundTenth(active.fixedStart), clampedEnd)
+      onUpdateAnchor({ kind: 'range', start: roundTenth(active.fixedStart), end: clampedEnd })
       onSeek(clampedEnd)
       return
     }
@@ -267,7 +244,7 @@ export default function VideoReviewTimeline({
       if (nextStart + span > safeDuration) nextStart = Math.max(0, safeDuration - span)
       const roundedStart = roundTenth(nextStart)
       const roundedEnd = clampTime(roundedStart + span, safeDuration)
-      onUpdateSegment(active.segmentId, roundedStart, roundedEnd)
+      onUpdateAnchor({ kind: 'range', start: roundedStart, end: roundedEnd })
       onSeek(roundedStart)
       return
     }
@@ -276,7 +253,7 @@ export default function VideoReviewTimeline({
       const dx = Math.abs(event.clientX - active.startX)
       if (!active.dragged && dx < DRAG_THRESHOLD_PX) return
       active.dragged = true
-      onUpdateSegment(active.segmentId, sec, null)
+      onUpdateAnchor({ kind: 'point', start: sec, end: null })
       onSeek(sec)
     }
   }
@@ -299,39 +276,35 @@ export default function VideoReviewTimeline({
     if (active.kind === 'track') {
       if (active.dragged) {
         if (pendingPreview && pendingPreview.end - pendingPreview.start >= MIN_RANGE_SEC) {
-          onAddRange(pendingPreview.start, pendingPreview.end)
+          onSelectRange(pendingPreview.start, pendingPreview.end)
         } else {
           const sec = clientXToSec(event.clientX)
           const lo = roundTenth(Math.min(active.startSec, sec))
           const hi = roundTenth(Math.max(active.startSec, sec))
           if (hi - lo >= MIN_RANGE_SEC) {
-            onAddRange(lo, hi)
+            onSelectRange(lo, hi)
           }
         }
       } else {
-        const sec = clientXToSec(event.clientX)
-        if (segments.length === 0) {
-          lastEmptyTrackClickRef.current = { time: event.timeStamp, sec }
-          onSelectPoint(sec)
-        }
-        onSeek(sec)
+        onSeek(clientXToSec(event.clientX))
       }
       return
     }
 
-    if ((active.kind === 'move' || active.kind === 'move-point') && !active.dragged) {
-      onActivateSegment(active.segmentId, true)
+    if (active.kind === 'move' && !active.dragged) {
+      onSeek(clientXToSec(event.clientX))
+      return
+    }
+
+    if (active.kind === 'move-point' && !active.dragged) {
+      onSeek(active.origStart)
     }
   }
 
   const handleTrackDoubleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (disabled || safeDuration <= 0 || !onDoubleClickPoint) return
     const sec = clientXToSec(event.clientX)
-    const lastEmpty = lastEmptyTrackClickRef.current
-    const replaceSec =
-      lastEmpty && event.timeStamp - lastEmpty.time <= 600 ? lastEmpty.sec : null
-    lastEmptyTrackClickRef.current = null
-    onDoubleClickPoint(sec, { replaceSec })
+    onDoubleClickPoint(sec)
   }
 
   const playheadPct = pct(currentTime)
@@ -341,46 +314,28 @@ export default function VideoReviewTimeline({
     return Math.min(84, Math.max(16, (hoveredEntry.anchorSec / safeDuration) * 100))
   }, [hoveredEntry, safeDuration])
 
-  const activeDraftSegment = useMemo(
-    () => segments.find((seg) => seg.id === activeSegmentId) ?? segments[0] ?? null,
-    [segments, activeSegmentId],
-  )
-
   const annotationHeight = packed.laneCount > 1 ? 8 + packed.laneCount * 9 : 22
-
-  const draftRanges = useMemo(
-    () => segments.filter((seg): seg is DraftSegment & { end: number } => seg.end != null && seg.end > seg.start),
-    [segments],
-  )
-  const draftPoints = useMemo(
-    () => segments.filter((seg) => seg.end == null || seg.end <= seg.start),
-    [segments],
-  )
 
   return (
     <div className={`vrt-wrap${dragging ? ' is-dragging' : ''}${disabled ? ' is-disabled' : ''}`}>
-      {segments.length > 0 ? (
+      {anchor ? (
         <div className="vrt-range-strip">
           <div className="vrt-range-bubble">
             <span>
-              {segments.length === 1 && activeDraftSegment?.end != null
-                ? `已选区间 ${formatTimeRange(activeDraftSegment.start, activeDraftSegment.end)} · ${roundTenth(
-                    activeDraftSegment.end - activeDraftSegment.start,
+              {anchor.kind === 'range'
+                ? `已选区间 ${formatTimeRange(anchor.start, anchor.end)} · ${roundTenth(
+                    anchor.end - anchor.start,
                   ).toFixed(1)}s`
-                : `已选 ${segments.length} 处${
-                    activeDraftSegment
-                      ? ` · 当前 ${formatTimeRangeCompact(activeDraftSegment.start, activeDraftSegment.end)}`
-                      : ''
-                  }`}
+                : `已标时间点 ${formatTime(anchor.start)}`}
             </span>
             <button
               type="button"
               className="vrt-range-clear"
-              aria-label="清空全部已选时间段"
-              title="清空全部"
+              aria-label="清除时间锚点，切回全篇"
+              title="切回全篇"
               onClick={(event) => {
                 event.stopPropagation()
-                onClearSegments()
+                onClearAnchor()
               }}
             >
               ×
@@ -396,11 +351,6 @@ export default function VideoReviewTimeline({
         >
           <div className="vrt-tooltip-head">
             <span className="vrt-tooltip-time">{hoveredEntry.segmentLabel}</span>
-            {getFeedbackSegments(hoveredEntry.fb).length > 1 ? (
-              <span className="vrt-tooltip-multi">
-                共{getFeedbackSegments(hoveredEntry.fb).length}处
-              </span>
-            ) : null}
             <span className="vrt-tooltip-author">{hoveredEntry.fb.author_name}</span>
           </div>
           <p className="vrt-tooltip-body">{hoveredEntry.fb.comment}</p>
@@ -413,7 +363,7 @@ export default function VideoReviewTimeline({
           className="vrt-surface"
           role="slider"
           tabIndex={0}
-          aria-label="视频时间轴轨道（单击跳转，双击标记时间点，按住拖拽可连续多选多个区间）"
+          aria-label="视频时间轴轨道（单击跳转，双击标当前秒，按住拖拽选区间）"
           aria-valuemin={0}
           aria-valuemax={Math.round(safeDuration)}
           aria-valuenow={Math.round(currentTime)}
@@ -440,88 +390,74 @@ export default function VideoReviewTimeline({
               <div className="vrt-played-fill" style={{ width: `${playheadPct}%` }} />
             </div>
 
-            {safeDuration > 0
-              ? draftRanges.map((seg) => {
-                  const left = pct(seg.start)
-                  const endPct = pct(seg.end)
-                  const isActive = seg.id === activeDraftSegment?.id
-                  return (
-                    <div
-                      key={seg.id}
-                      className={`vrt-selection${isActive ? ' is-active' : ''}`}
-                      style={{
-                        left: `${left}%`,
-                        width: `${Math.max(1.2, endPct - left)}%`,
-                      }}
-                      onPointerDown={(event) => handleRangeBodyDown(event, seg)}
-                    >
-                      <button
-                        type="button"
-                        className="vrt-handle is-in"
-                        aria-label={`调整区间起点 ${formatTime(seg.start)}`}
-                        onPointerDown={(event) => handleHandleInDown(event, seg)}
-                        onDoubleClick={(event) => event.stopPropagation()}
-                      >
-                        <span aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="vrt-handle is-out"
-                        aria-label={`调整区间终点 ${formatTime(seg.end)}`}
-                        onPointerDown={(event) => handleHandleOutDown(event, seg)}
-                        onDoubleClick={(event) => event.stopPropagation()}
-                      >
-                        <span aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="vrt-seg-remove"
-                        aria-label={`删除区间 ${formatTimeRangeCompact(seg.start, seg.end)}`}
-                        onPointerDown={(event) => event.stopPropagation()}
-                        onDoubleClick={(event) => event.stopPropagation()}
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          onRemoveSegment(seg.id)
-                        }}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  )
-                })
-              : null}
+            {safeDuration > 0 && anchor?.kind === 'range' ? (
+              <div
+                className="vrt-selection is-active"
+                style={{
+                  left: `${pct(anchor.start)}%`,
+                  width: `${Math.max(1.2, pct(anchor.end) - pct(anchor.start))}%`,
+                }}
+                onPointerDown={(event) => handleRangeBodyDown(event, anchor.start, anchor.end)}
+              >
+                <button
+                  type="button"
+                  className="vrt-handle is-in"
+                  aria-label={`调整区间起点 ${formatTime(anchor.start)}`}
+                  onPointerDown={(event) => handleHandleInDown(event, anchor.end)}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                >
+                  <span aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="vrt-handle is-out"
+                  aria-label={`调整区间终点 ${formatTime(anchor.end)}`}
+                  onPointerDown={(event) => handleHandleOutDown(event, anchor.start)}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                >
+                  <span aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="vrt-seg-remove"
+                  aria-label={`移除区间 ${formatTimeRange(anchor.start, anchor.end)}`}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    onClearAnchor()
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            ) : null}
 
-            {safeDuration > 0
-              ? draftPoints.map((seg) => {
-                  const isActive = seg.id === activeDraftSegment?.id
-                  return (
-                    <button
-                      key={seg.id}
-                      type="button"
-                      className={`vrt-draft-point${isActive ? ' is-active' : ''}`}
-                      style={{ left: `${pct(seg.start)}%` }}
-                      aria-label={`已选时间点 ${formatTime(seg.start)}`}
-                      onPointerDown={(event) => handlePointDown(event, seg)}
-                    >
-                      <span className="vrt-draft-point-pin" aria-hidden="true" />
-                      <span
-                        className="vrt-draft-point-x"
-                        role="button"
-                        tabIndex={-1}
-                        aria-label={`移除时间点 ${formatTime(seg.start)}`}
-                        onPointerDown={(event) => event.stopPropagation()}
-                        onDoubleClick={(event) => event.stopPropagation()}
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          onRemoveSegment(seg.id)
-                        }}
-                      >
-                        ×
-                      </span>
-                    </button>
-                  )
-                })
-              : null}
+            {safeDuration > 0 && anchor?.kind === 'point' ? (
+              <button
+                type="button"
+                className="vrt-draft-point is-active"
+                style={{ left: `${pct(anchor.start)}%` }}
+                aria-label={`已选时间点 ${formatTime(anchor.start)}`}
+                onPointerDown={(event) => handlePointDown(event, anchor.start)}
+              >
+                <span className="vrt-draft-point-pin" aria-hidden="true" />
+                <span
+                  className="vrt-draft-point-x"
+                  role="button"
+                  tabIndex={-1}
+                  aria-label={`移除时间点 ${formatTime(anchor.start)}`}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    onClearAnchor()
+                  }}
+                >
+                  ×
+                </span>
+              </button>
+            ) : null}
 
             {previewRange && safeDuration > 0 ? (
               <div
