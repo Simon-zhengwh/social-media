@@ -147,6 +147,22 @@ async def _stream_upload_to_temp(
         raise
 
 
+@router.get("/videos")
+def list_videos(request: Request):
+    result = service.list_videos(request_db(request))
+    result["viewer"] = _viewer_info(request)
+    return result
+
+
+@router.get("/export")
+def export_videos(request: Request, item_id: str | None = None):
+    return service.export_videos(
+        request_db(request),
+        request_merchant_id(request),
+        item_id=item_id,
+    )
+
+
 @router.get("/batches")
 def list_batches(request: Request):
     result = service.list_batches(request_db(request))

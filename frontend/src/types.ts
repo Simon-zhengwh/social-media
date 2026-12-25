@@ -997,6 +997,8 @@ export type VideoReviewVersion = {
 }
 
 export type VideoReviewItem = {
+  batch_id?: string
+  batch_slug?: string
   item_id: string
   order: number
   title: string
@@ -1009,7 +1011,58 @@ export type VideoReviewItem = {
   current_version_id: string | null
   versions: VideoReviewVersion[]
   open_feedback_count: number
+  total_feedback_count?: number
   long_term_rule_count: number
+  open_long_term_rule_count?: number
+  created_at?: string | null
+}
+
+export type VideoReviewFlatItem = VideoReviewItem & {
+  batch_id: string
+  batch_slug: string
+  total_feedback_count: number
+  open_long_term_rule_count: number
+  created_at: string | null
+}
+
+export type VideoReviewVideosResponse = {
+  items: VideoReviewFlatItem[]
+  feedback: VideoReviewFeedback[]
+  total_count: number
+  version_count: number
+  open_feedback_count: number
+  total_feedback_count: number
+  long_term_rule_count: number
+  viewer?: VideoReviewViewer
+}
+
+export type VideoReviewVideosExport = {
+  schema_version: string
+  exported_at: string
+  merchant_id: string
+  filter_item_id: string | null
+  stats: {
+    item_count: number
+    version_count: number
+    total_feedback_count: number
+    open_feedback_count: number
+    resolved_feedback_count: number
+    long_term_rule_count: number
+  }
+  long_term_rules: Array<
+    VideoReviewFeedback & {
+      batch_slug: string
+      item_title: string
+    }
+  >
+  items: Array<
+    Omit<
+      VideoReviewFlatItem,
+      'open_feedback_count' | 'total_feedback_count' | 'long_term_rule_count' | 'open_long_term_rule_count' | 'created_at'
+    > & {
+      feedback: VideoReviewFeedback[]
+    }
+  >
 }
 
 export type VideoReviewViewer = {

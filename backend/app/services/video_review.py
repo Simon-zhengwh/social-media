@@ -437,12 +437,109 @@ def _serialize_batch_summary(db: Any, doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_NUMERIC_TITLE_RE = re.compile(r"^\s*(\d+)(?:\b|[\s·\-_])")
+
+
+def _extract_video_number(item: dict[str, Any]) -> int | None:
+    title = str(item.get("title") or "").strip()
+    if title.isdigit():
+        return int(title)
+    item_id = str(item.get("item_id") or "").strip()
+    if item_id.isdigit():
+        return int(item_id)
+    match = _NUMERIC_TITLE_RE.match(title)
+    if match:
+        return int(match.group(1))
+    return None
+
+
 def list_batches(db: Any) -> dict[str, Any]:
     docs = list(db[BATCH_COLLECTION].find({}).sort("created_at", -1))
     rule_count = int(db[FEEDBACK_COLLECTION].count_documents({"scope": "long_term_rule"}))
     return {
         "items": [_serialize_batch_summary(db, doc) for doc in docs],
         "merchant_long_term_rule_count": rule_count,
+    }
+
+
+def list_videos(db: Any) -> dict[str, Any]:
+    """Flatten all videos across batches using notablescan-safe merchant/batch indexes."""
+    batch_docs = list(db[BATCH_COLLECTION].find({}).sort("created_at", -1))
+    items_out: list[dict[str, Any]] = []
+    feedback_all: list[dict[str, Any]] = []
+    total_versions = 0
+
+    for batch_doc in batch_docs:
+        batch_id = str(batch_doc["_id"])
+        batch_slug = str(batch_doc.get("slug") or "")
+        batch_created_at = _iso(batch_doc.get("created_at"))
+
+        versions = list(db[VERSION_COLLECTION].find({"batch_id": batch_id}).sort("created_at", -1))
+        total_versions += len(versions)
+        versions_by_item: dict[str, list[dict[str, Any]]] = {}
+        for ver in versions:
+            ver_item_id = str(ver.get("item_id") or "")
+            versions_by_item.setdefault(ver_item_id, []).append(_serialize_version(ver))
+        for item_versions in versions_by_item.values():
+            item_versions.sort(key=lambda item: item["version"], reverse=True)
+
+        feedback_docs = list(db[FEEDBACK_COLLECTION].find({"batch_id": batch_id}).sort("created_at", -1))
+        batch_feedback = [_serialize_feedback(fb) for fb in feedback_docs]
+        feedback_all.extend(batch_feedback)
+
+        open_by_item: dict[str, int] = {}
+        total_by_item: dict[str, int] = {}
+        rules_by_item: dict[str, int] = {}
+        open_rules_by_item: dict[str, int] = {}
+        for fb in batch_feedback:
+            iid = fb["item_id"]
+            total_by_item[iid] = total_by_item.get(iid, 0) + 1
+            if fb["status"] == "open":
+                open_by_item[iid] = open_by_item.get(iid, 0) + 1
+                if fb["scope"] == "long_term_rule":
+                    open_rules_by_item[iid] = open_rules_by_item.get(iid, 0) + 1
+            if fb["scope"] == "long_term_rule":
+                rules_by_item[iid] = rules_by_item.get(iid, 0) + 1
+
+        for raw_item in list(batch_doc.get("items") or []):
+            item = _serialize_item(raw_item)
+            iid = item["item_id"]
+            item_versions = versions_by_item.get(iid, [])
+            if not item["current_version_id"] and item_versions:
+                item["current_version_id"] = item_versions[0]["id"]
+            latest_created_at = item_versions[0]["created_at"] if item_versions else batch_created_at
+            item["batch_id"] = batch_id
+            item["batch_slug"] = batch_slug
+            item["versions"] = item_versions
+            item["open_feedback_count"] = open_by_item.get(iid, 0)
+            item["total_feedback_count"] = total_by_item.get(iid, 0)
+            item["long_term_rule_count"] = rules_by_item.get(iid, 0)
+            item["open_long_term_rule_count"] = open_rules_by_item.get(iid, 0)
+            item["created_at"] = latest_created_at
+            items_out.append(item)
+
+    # Non-numeric items sort by created_at DESC; numeric items always lead in numeric DESC order (013 -> 001).
+    items_out.sort(
+        key=lambda item: (str(item.get("created_at") or ""), str(item.get("item_id") or "")),
+        reverse=True,
+    )
+    items_out.sort(
+        key=lambda item: (0, -num) if (num := _extract_video_number(item)) is not None else (1, 0)
+    )
+    feedback_all.sort(
+        key=lambda fb: (fb["batch_id"], fb["item_id"], fb["timestamp_sec"], fb["created_at"] or "")
+    )
+
+    open_total = sum(1 for fb in feedback_all if fb["status"] == "open")
+    rule_total = sum(1 for fb in feedback_all if fb["scope"] == "long_term_rule")
+    return {
+        "items": items_out,
+        "feedback": feedback_all,
+        "total_count": len(items_out),
+        "version_count": total_versions,
+        "open_feedback_count": open_total,
+        "total_feedback_count": len(feedback_all),
+        "long_term_rule_count": rule_total,
     }
 
 
@@ -1005,6 +1102,90 @@ def export_batch(db: Any, merchant_id: str, batch_ref: str) -> dict[str, Any]:
             "open_feedback_count": detail["open_feedback_count"],
             "resolved_feedback_count": sum(
                 1 for fb in detail["feedback"] if fb["status"] == "resolved"
+            ),
+            "long_term_rule_count": len(long_term_rules),
+        },
+        "long_term_rules": long_term_rules,
+        "items": items_export,
+    }
+
+
+def export_videos(
+    db: Any,
+    merchant_id: str,
+    *,
+    item_id: str | None = None,
+) -> dict[str, Any]:
+    listing = list_videos(db)
+    target_item_id = str(item_id or "").strip()
+    if target_item_id:
+        selected_items = [item for item in listing["items"] if item["item_id"] == target_item_id]
+        if not selected_items:
+            raise VideoReviewError(404, "item_not_found", f"未找到视频条目：{target_item_id}")
+    else:
+        selected_items = listing["items"]
+
+    selected_keys = {(item["batch_id"], item["item_id"]) for item in selected_items}
+    scoped_feedback = [
+        fb for fb in listing["feedback"] if (fb["batch_id"], fb["item_id"]) in selected_keys
+    ]
+    feedback_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    item_meta_by_key = {
+        (item["batch_id"], item["item_id"]): item for item in selected_items
+    }
+    long_term_rules: list[dict[str, Any]] = []
+
+    for fb in scoped_feedback:
+        key = (fb["batch_id"], fb["item_id"])
+        feedback_by_key.setdefault(key, []).append(fb)
+        if fb["scope"] == "long_term_rule":
+            meta = item_meta_by_key.get(key) or {}
+            long_term_rules.append(
+                {
+                    **fb,
+                    "batch_slug": meta.get("batch_slug", ""),
+                    "item_title": meta.get("title", fb["item_id"]),
+                }
+            )
+
+    items_export = []
+    for item in selected_items:
+        key = (item["batch_id"], item["item_id"])
+        item_fb = sorted(
+            feedback_by_key.get(key, []),
+            key=lambda row: (row["timestamp_sec"], row["created_at"] or ""),
+        )
+        items_export.append(
+            {
+                "batch_id": item["batch_id"],
+                "batch_slug": item["batch_slug"],
+                "item_id": item["item_id"],
+                "order": item["order"],
+                "title": item["title"],
+                "subtitle": item["subtitle"],
+                "platform": item["platform"],
+                "template_tag": item["template_tag"],
+                "script_text": item["script_text"],
+                "storyboard_text": item["storyboard_text"],
+                "qa_summary": item["qa_summary"],
+                "current_version_id": item["current_version_id"],
+                "versions": item["versions"],
+                "feedback": item_fb,
+            }
+        )
+
+    return {
+        "schema_version": "video_review_videos_export.v1",
+        "exported_at": _iso(_now()),
+        "merchant_id": merchant_id,
+        "filter_item_id": target_item_id or None,
+        "stats": {
+            "item_count": len(items_export),
+            "version_count": sum(len(item["versions"]) for item in items_export),
+            "total_feedback_count": len(scoped_feedback),
+            "open_feedback_count": sum(1 for fb in scoped_feedback if fb["status"] == "open"),
+            "resolved_feedback_count": sum(
+                1 for fb in scoped_feedback if fb["status"] == "resolved"
             ),
             "long_term_rule_count": len(long_term_rules),
         },

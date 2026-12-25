@@ -762,3 +762,161 @@ def test_multi_segment_feedback_sorting_validation_legacy_compat_and_export(tmp_
     assert rule["timecode_labels"] == ["00:01.0 - 00:03.0", "00:09.0 - 00:11.0", "00:14.2"]
     assert rule["timecode_label"] == "00:01.0 - 00:03.0 / 00:09.0 - 00:11.0 / 00:14.2"
 
+
+def test_flat_videos_endpoint_merges_batches_sorts_desc_and_exports(client: TestClient):
+    # Create two separate batches with out-of-order numbered items plus non-numeric items
+    client.post(
+        "/api/merchants/merchant-1/video-review/batches",
+        json={
+            "slug": "batch-old",
+            "title": "旧批次",
+            "items": [
+                {"item_id": "001", "order": 1, "title": "001", "platform": "IG Reels"},
+                {"item_id": "010", "order": 2, "title": "010", "platform": "TikTok"},
+                {"item_id": "alpha", "order": 3, "title": "宣传片 A", "platform": "IG Reels"},
+            ],
+        },
+    )
+    client.post(
+        "/api/merchants/merchant-1/video-review/batches",
+        json={
+            "slug": "batch-new",
+            "title": "新批次",
+            "items": [
+                {"item_id": "002", "order": 1, "title": "002", "platform": "IG Reels"},
+                {"item_id": "013", "order": 2, "title": "013", "platform": "TikTok"},
+                {"item_id": "beta", "order": 3, "title": "宣传片 B", "platform": "TikTok"},
+            ],
+        },
+    )
+
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"0" * 256
+    # Upload 2 versions on 001 (from batch-old)
+    v1_001 = client.post(
+        "/api/merchants/merchant-1/video-review/batches/batch-old/items/001/versions",
+        data={"label": "v1", "duration_sec": "15.2"},
+        files={"video": ("001_v1.mp4", fake_mp4, "video/mp4")},
+    ).json()
+    v2_001 = client.post(
+        "/api/merchants/merchant-1/video-review/batches/batch-old/items/001/versions",
+        data={"label": "v2", "duration_sec": "15.0"},
+        files={"video": ("001_v2.mp4", fake_mp4, "video/mp4")},
+    ).json()
+    # Upload 1 version on 013 (from batch-new)
+    v1_013 = client.post(
+        "/api/merchants/merchant-1/video-review/batches/batch-new/items/013/versions",
+        data={"label": "v1", "duration_sec": "14.7"},
+        files={"video": ("013_v1.mp4", fake_mp4, "video/mp4")},
+    ).json()
+    # Upload older/newer versions on non-numeric items to verify created_at DESC tie-break
+    client.post(
+        "/api/merchants/merchant-1/video-review/batches/batch-old/items/alpha/versions",
+        data={"label": "v1", "duration_sec": "10.0"},
+        files={"video": ("alpha.mp4", fake_mp4, "video/mp4")},
+    )
+    client.post(
+        "/api/merchants/merchant-1/video-review/batches/batch-new/items/beta/versions",
+        data={"label": "v1", "duration_sec": "12.0"},
+        files={"video": ("beta.mp4", fake_mp4, "video/mp4")},
+    )
+
+    # Feedback across both batches (open, resolved, long_term_rule)
+    fb_open = client.post(
+        "/api/merchants/merchant-1/video-review/batches/batch-old/items/001/feedback",
+        json={
+            "version_id": v2_001["id"],
+            "timestamp_sec": 3.2,
+            "author_name": "小李",
+            "scope": "long_term_rule",
+            "comment": "字幕统一加大",
+        },
+    ).json()
+    fb_resolved = client.post(
+        "/api/merchants/merchant-1/video-review/batches/batch-old/items/001/feedback",
+        json={
+            "version_id": v1_001["id"],
+            "timestamp_sec": 1.0,
+            "author_name": "小王",
+            "comment": "已修好",
+        },
+    ).json()
+    client.patch(
+        f"/api/merchants/merchant-1/video-review/feedback/{fb_resolved['id']}",
+        json={"status": "resolved"},
+    )
+    client.post(
+        "/api/merchants/merchant-1/video-review/batches/batch-new/items/013/feedback",
+        json={
+            "version_id": v1_013["id"],
+            "timestamp_sec": 5.5,
+            "author_name": "小陈",
+            "comment": "结尾再停 0.5s",
+        },
+    )
+
+    # 1. Verify GET /videos flattens, sorts numerically DESC then non-numeric created_at DESC
+    resp = client.get("/api/merchants/merchant-1/video-review/videos")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total_count"] == 6
+    assert data["version_count"] == 5
+    assert data["open_feedback_count"] == 2
+    assert data["total_feedback_count"] == 3
+    assert data["long_term_rule_count"] == 1
+    assert "viewer" in data
+
+    ordered_ids = [item["item_id"] for item in data["items"]]
+    assert ordered_ids == ["013", "010", "002", "001", "beta", "alpha"]
+
+    by_id = {item["item_id"]: item for item in data["items"]}
+    assert by_id["001"]["batch_slug"] == "batch-old"
+    assert len(by_id["001"]["versions"]) == 2
+    assert [v["version"] for v in by_id["001"]["versions"]] == [2, 1]
+    assert by_id["001"]["open_feedback_count"] == 1
+    assert by_id["001"]["total_feedback_count"] == 2
+    assert by_id["001"]["long_term_rule_count"] == 1
+    assert by_id["001"]["open_long_term_rule_count"] == 1
+    assert by_id["013"]["batch_slug"] == "batch-new"
+    assert by_id["013"]["open_feedback_count"] == 1
+    assert by_id["013"]["open_long_term_rule_count"] == 0
+    assert by_id["002"]["open_feedback_count"] == 0
+    assert len(data["feedback"]) == 3
+
+    # 2. Verify GET /export returns all videos + long_term_rules
+    exp_all = client.get("/api/merchants/merchant-1/video-review/export")
+    assert exp_all.status_code == 200
+    body_all = exp_all.json()
+    assert body_all["schema_version"] == "video_review_videos_export.v1"
+    assert body_all["filter_item_id"] is None
+    assert [i["item_id"] for i in body_all["items"]] == ["013", "010", "002", "001", "beta", "alpha"]
+    assert body_all["stats"] == {
+        "item_count": 6,
+        "version_count": 5,
+        "total_feedback_count": 3,
+        "open_feedback_count": 2,
+        "resolved_feedback_count": 1,
+        "long_term_rule_count": 1,
+    }
+    assert len(body_all["long_term_rules"]) == 1
+    assert body_all["long_term_rules"][0]["id"] == fb_open["id"]
+
+    # 3. Verify GET /export?item_id=001 filters cleanly to single video
+    exp_one = client.get("/api/merchants/merchant-1/video-review/export?item_id=001")
+    assert exp_one.status_code == 200
+    body_one = exp_one.json()
+    assert body_one["filter_item_id"] == "001"
+    assert [i["item_id"] for i in body_one["items"]] == ["001"]
+    assert body_one["stats"] == {
+        "item_count": 1,
+        "version_count": 2,
+        "total_feedback_count": 2,
+        "open_feedback_count": 1,
+        "resolved_feedback_count": 1,
+        "long_term_rule_count": 1,
+    }
+    assert [f["timestamp_sec"] for f in body_one["items"][0]["feedback"]] == [1.0, 3.2]
+
+    # Unknown item_id returns 404
+    missing = client.get("/api/merchants/merchant-1/video-review/export?item_id=nonexistent")
+    assert missing.status_code == 404
+

@@ -50,6 +50,8 @@ import type {
   VideoReviewRulesExport,
   VideoReviewScope,
   VideoReviewVersion,
+  VideoReviewVideosExport,
+  VideoReviewVideosResponse,
 } from './types'
 
 
@@ -1709,6 +1711,15 @@ export async function listMediaMigrationJobs(
 }
 
 // ---------- Video review ----------
+
+export async function listVideoReviewVideos(): Promise<VideoReviewVideosResponse> {
+  return parseResponse(await apiFetch('/api/video-review/videos'))
+}
+
+export async function exportVideoReviewVideos(itemId?: string): Promise<VideoReviewVideosExport> {
+  const query = itemId ? `?item_id=${encodeURIComponent(itemId)}` : ''
+  return parseResponse(await apiFetch(`/api/video-review/export${query}`))
+}
 
 export async function listVideoReviewBatches(): Promise<VideoReviewBatchesResponse> {
   return parseResponse(await apiFetch('/api/video-review/batches'))
