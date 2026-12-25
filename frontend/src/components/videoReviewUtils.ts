@@ -1,6 +1,18 @@
-import type { VideoReviewFeedback, VideoReviewSegment } from '../types'
+import type { VideoReviewFeedback, VideoReviewSegment, VideoReviewVersion } from '../types'
 
 export const MAX_FEEDBACK_SEGMENTS = 1
+
+export function resolveVersionPlaybackUrl(
+  merchantId: string,
+  version: Pick<VideoReviewVersion, 'id' | 'video_url' | 'preview_video_url'> | null | undefined,
+): string {
+  if (!version?.id) return ''
+  const hasPreview = Boolean(version.preview_video_url?.trim())
+  const hasMaster = Boolean(version.video_url?.trim())
+  if (!hasPreview && !hasMaster) return ''
+  const base = `/api/merchants/${encodeURIComponent(merchantId)}/video-review/versions/${encodeURIComponent(version.id)}/media`
+  return `${base}?variant=${hasPreview ? 'preview' : 'master'}`
+}
 
 export type DraftAnchor =
   | { kind: 'point'; start: number; end: null }

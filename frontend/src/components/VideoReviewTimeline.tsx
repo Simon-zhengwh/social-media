@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { memo, useMemo, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 
 import type { VideoReviewFeedback, VideoReviewSegment } from '../types'
@@ -79,7 +79,7 @@ function toneClass(fb: VideoReviewFeedback): string {
   return 'is-normal'
 }
 
-export default function VideoReviewTimeline({
+function VideoReviewTimeline({
   duration,
   currentTime,
   anchor,
@@ -560,3 +560,5 @@ export default function VideoReviewTimeline({
     </div>
   )
 }
+
+export default memo(VideoReviewTimeline)

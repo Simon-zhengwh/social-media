@@ -1210,3 +1210,288 @@ def test_overall_feedback_crud_sorting_export_and_legacy_zero_second_compat(tmp_
     assert del_resp.status_code == 200
 
 
+def test_preview_video_upload_backfill_and_local_variant_routing(client: TestClient):
+    client.post(
+        "/api/merchants/merchant-1/video-review/batches",
+        json={
+            "slug": "preview-batch",
+            "title": "Preview Batch",
+            "items": [
+                {"item_id": "001", "title": "001"},
+                {"item_id": "002", "title": "002"},
+            ],
+        },
+    )
+
+    master_v1 = b"\x00\x00\x00\x18ftypmp42MASTER_V1" + b"M" * 512
+    nobgm_v1 = b"\x00\x00\x00\x18ftypmp42NOBGM_V1" + b"N" * 256
+    preview_v1 = b"\x00\x00\x00\x18ftypmp42PREVIEW_V1" + b"P" * 128
+
+    # 1. Upload v1 WITHOUT preview_video -> preview fields default to None, default /media falls back to master
+    v1_resp = client.post(
+        "/api/merchants/merchant-1/video-review/batches/preview-batch/items/001/versions",
+        data={"label": "v1 初版", "change_note": "初始母带", "duration_sec": "15.0"},
+        files={
+            "video": ("001_v1_master.mp4", master_v1, "video/mp4"),
+            "no_bgm_video": ("001_v1_nobgm.mp4", nobgm_v1, "video/mp4"),
+        },
+    )
+    assert v1_resp.status_code == 201
+    v1 = v1_resp.json()
+    assert v1["preview_object_key"] is None
+    assert v1["preview_video_url"] is None
+    assert v1["preview_size_bytes"] is None
+    assert v1["size_bytes"] == len(master_v1)
+
+    # Add existing feedback on v1 to ensure preview backfill never mutates feedback
+    fb_resp = client.post(
+        "/api/merchants/merchant-1/video-review/batches/preview-batch/items/001/feedback",
+        json={
+            "version_id": v1["id"],
+            "timestamp_sec": 3.5,
+            "author_name": "审片人",
+            "comment": "保留这条审片意见",
+        },
+    )
+    assert fb_resp.status_code == 201
+    fb_before = fb_resp.json()
+
+    # Before backfill: default and ?variant=preview fall back to master
+    default_before = client.get(f"/api/merchants/merchant-1/video-review/versions/{v1['id']}/media")
+    assert default_before.status_code == 200
+    assert default_before.content == master_v1
+    assert default_before.headers["x-video-variant"] == "master"
+
+    preview_before = client.get(
+        f"/api/merchants/merchant-1/video-review/versions/{v1['id']}/media?variant=preview"
+    )
+    assert preview_before.status_code == 200
+    assert preview_before.content == master_v1
+    assert preview_before.headers["x-video-variant"] == "master"
+
+    # 2. Backfill preview via POST .../versions/{version_id}/preview
+    backfill_resp = client.post(
+        f"/api/merchants/merchant-1/video-review/batches/preview-batch/items/001/versions/{v1['id']}/preview",
+        files={"preview_video": ("001_v1_preview.mp4", preview_v1, "video/mp4")},
+    )
+    assert backfill_resp.status_code == 200
+    v1_after = backfill_resp.json()
+    assert v1_after["id"] == v1["id"]
+    assert v1_after["version"] == 1
+    assert v1_after["label"] == "v1 初版"
+    assert v1_after["change_note"] == "初始母带"
+    assert v1_after["object_key"] == v1["object_key"]
+    assert v1_after["video_url"] == v1["video_url"]
+    assert v1_after["no_bgm_object_key"] == v1["no_bgm_object_key"]
+    assert v1_after["no_bgm_url"] == v1["no_bgm_url"]
+    assert v1_after["size_bytes"] == v1["size_bytes"]
+    assert v1_after["sha256"] == v1["sha256"]
+    assert v1_after["created_at"] == v1["created_at"]
+    assert v1_after["preview_object_key"] is not None
+    assert "-preview-" in v1_after["preview_object_key"]
+    assert v1_after["preview_video_url"] is not None
+    assert v1_after["preview_size_bytes"] == len(preview_v1)
+
+    # Feedback untouched
+    videos_data = client.get("/api/merchants/merchant-1/video-review/videos").json()
+    assert len(videos_data["feedback"]) == 1
+    assert videos_data["feedback"][0]["id"] == fb_before["id"]
+    assert videos_data["feedback"][0]["comment"] == "保留这条审片意见"
+
+    # After backfill: default and ?variant=preview serve preview; ?variant=master / main serve master; no_bgm serves no_bgm
+    default_after = client.get(f"/api/merchants/merchant-1/video-review/versions/{v1['id']}/media")
+    assert default_after.status_code == 200
+    assert default_after.content == preview_v1
+    assert default_after.headers["x-video-variant"] == "preview"
+
+    preview_after = client.get(
+        f"/api/merchants/merchant-1/video-review/versions/{v1['id']}/media?variant=preview"
+    )
+    assert preview_after.status_code == 200
+    assert preview_after.content == preview_v1
+    assert preview_after.headers["x-video-variant"] == "preview"
+
+    master_after = client.get(
+        f"/api/merchants/merchant-1/video-review/versions/{v1['id']}/media?variant=master"
+    )
+    assert master_after.status_code == 200
+    assert master_after.content == master_v1
+    assert master_after.headers["x-video-variant"] == "master"
+
+    main_after = client.get(
+        f"/api/merchants/merchant-1/video-review/versions/{v1['id']}/media?variant=main"
+    )
+    assert main_after.status_code == 200
+    assert main_after.content == master_v1
+    assert main_after.headers["x-video-variant"] == "master"
+
+    nobgm_after = client.get(
+        f"/api/merchants/merchant-1/video-review/versions/{v1['id']}/media?variant=no_bgm"
+    )
+    assert nobgm_after.status_code == 200
+    assert nobgm_after.content == nobgm_v1
+    assert nobgm_after.headers["x-video-variant"] == "no_bgm"
+
+    # Validation errors on backfill endpoint
+    bad_ext = client.post(
+        f"/api/merchants/merchant-1/video-review/batches/preview-batch/items/001/versions/{v1['id']}/preview",
+        files={"preview_video": ("bad.txt", b"hello", "text/plain")},
+    )
+    assert bad_ext.status_code == 415
+
+    empty_file = client.post(
+        f"/api/merchants/merchant-1/video-review/batches/preview-batch/items/001/versions/{v1['id']}/preview",
+        files={"preview_video": ("empty.mp4", b"", "video/mp4")},
+    )
+    assert empty_file.status_code == 400
+
+    wrong_item = client.post(
+        f"/api/merchants/merchant-1/video-review/batches/preview-batch/items/002/versions/{v1['id']}/preview",
+        files={"preview_video": ("p.mp4", preview_v1, "video/mp4")},
+    )
+    assert wrong_item.status_code == 404
+
+    # 3. Upload v2 WITH preview_video directly on POST .../versions
+    master_v2 = b"\x00\x00\x00\x18ftypmp42MASTER_V2" + b"M" * 600
+    preview_v2 = b"\x00\x00\x00\x18ftypmp42PREVIEW_V2" + b"P" * 160
+    v2_resp = client.post(
+        "/api/merchants/merchant-1/video-review/batches/preview-batch/items/001/versions",
+        data={"label": "v2", "duration_sec": "15.2"},
+        files={
+            "video": ("001_v2_master.mp4", master_v2, "video/mp4"),
+            "preview_video": ("001_v2_preview.mp4", preview_v2, "video/mp4"),
+        },
+    )
+    assert v2_resp.status_code == 201
+    v2 = v2_resp.json()
+    assert v2["preview_object_key"] is not None
+    assert v2["preview_video_url"] is not None
+    assert v2["preview_size_bytes"] == len(preview_v2)
+    assert v2["size_bytes"] == len(master_v2)
+    assert client.get(v2["preview_video_url"]).content == preview_v2
+    assert client.get(v2["video_url"]).content == master_v2
+
+
+def test_remote_media_proxy_prefers_preview_and_falls_back_to_master(tmp_path: Path, monkeypatch):
+    import httpx
+
+    db = _FakeDb()
+    settings = Settings(storage_dir=str(tmp_path / "storage"), max_video_review_bytes=1_000_000)
+    store = LocalObjectStore(settings.storage_path / "objects")
+    db.video_review_versions.insert_one({
+        "_id": "vrv_with_preview",
+        "batch_id": "vrb_1",
+        "item_id": "clip-1",
+        "version": 1,
+        "object_key": "artifacts/video-review/vrb_1/clip-1/v1-master.mp4",
+        "video_url": "https://blob.example.test/v1-master.mp4",
+        "preview_object_key": "artifacts/video-review/vrb_1/clip-1/v1-preview.mp4",
+        "preview_video_url": "https://blob.example.test/v1-preview.mp4",
+        "preview_size_bytes": 1234,
+    })
+    db.video_review_versions.insert_one({
+        "_id": "vrv_master_only",
+        "batch_id": "vrb_1",
+        "item_id": "clip-2",
+        "version": 1,
+        "object_key": "artifacts/video-review/vrb_1/clip-2/v1-master.mp4",
+        "video_url": "https://blob.example.test/v2-master.mp4",
+    })
+    seen: list[dict[str, str]] = []
+
+    class _FakeUpstreamStream:
+        def __init__(self, status_code: int, headers: dict[str, str], body: bytes) -> None:
+            self.status_code = status_code
+            self.headers = httpx.Headers(headers)
+            self._body = body
+
+        async def aiter_bytes(self, chunk_size: int = 262144):
+            yield self._body
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def build_request(self, method: str, url: str, headers: dict[str, str] | None = None):
+            seen.append({"method": method, "url": url, **(headers or {})})
+            return {"method": method, "url": url, "headers": headers or {}}
+
+        async def send(self, request, stream: bool = False):
+            tag = b"PREV" if "preview" in request["url"] else b"MAST"
+            if "Range" in request["headers"]:
+                return _FakeUpstreamStream(
+                    206,
+                    {"content-type": "video/mp4", "content-length": "4", "content-range": "bytes 0-3/100"},
+                    tag,
+                )
+            return _FakeUpstreamStream(
+                200,
+                {"content-type": "video/mp4", "content-length": "4"},
+                tag,
+            )
+
+        async def head(self, url: str, headers: dict[str, str] | None = None):
+            seen.append({"method": "HEAD", "url": url, **(headers or {})})
+            return _FakeUpstreamStream(200, {"content-type": "video/mp4", "content-length": "100"}, b"")
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(video_review_route.httpx, "AsyncClient", _FakeAsyncClient)
+
+    app = FastAPI()
+    app.state.db = db
+    app.state.store = store
+    app.state.settings = settings
+    app.state.merchant_id = "merchant-1"
+    app.include_router(video_review_route.router, prefix="/api/merchants/{merchant_id}")
+    client = TestClient(app)
+
+    # Default (no variant) -> preview
+    r_default = client.get(
+        "/api/merchants/merchant-1/video-review/versions/vrv_with_preview/media",
+        headers={"Range": "bytes=0-3"},
+    )
+    assert r_default.status_code == 206
+    assert r_default.headers["accept-ranges"] == "bytes"
+    assert r_default.headers["x-video-variant"] == "preview"
+    assert r_default.content == b"PREV"
+    assert seen[-1]["url"] == "https://blob.example.test/v1-preview.mp4"
+    assert seen[-1]["x-ms-version"] == "2020-10-02"
+
+    # Explicit ?variant=preview -> preview
+    r_preview = client.get(
+        "/api/merchants/merchant-1/video-review/versions/vrv_with_preview/media?variant=preview",
+        headers={"Range": "bytes=0-3"},
+    )
+    assert r_preview.status_code == 206
+    assert r_preview.headers["x-video-variant"] == "preview"
+    assert r_preview.content == b"PREV"
+
+    # Explicit ?variant=master -> original lossless master
+    r_master = client.get(
+        "/api/merchants/merchant-1/video-review/versions/vrv_with_preview/media?variant=master",
+        headers={"Range": "bytes=0-3"},
+    )
+    assert r_master.status_code == 206
+    assert r_master.headers["x-video-variant"] == "master"
+    assert r_master.content == b"MAST"
+    assert seen[-1]["url"] == "https://blob.example.test/v1-master.mp4"
+
+    # Master-only version: default & ?variant=preview automatically fall back to master
+    for query in ("", "?variant=preview"):
+        r_fallback = client.get(
+            f"/api/merchants/merchant-1/video-review/versions/vrv_master_only/media{query}",
+            headers={"Range": "bytes=0-3"},
+        )
+        assert r_fallback.status_code == 206
+        assert r_fallback.headers["accept-ranges"] == "bytes"
+        assert r_fallback.headers["x-video-variant"] == "master"
+        assert r_fallback.content == b"MAST"
+        assert seen[-1]["url"] == "https://blob.example.test/v2-master.mp4"
+
+
+

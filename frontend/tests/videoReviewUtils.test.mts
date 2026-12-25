@@ -16,6 +16,7 @@ import {
   normalizeFeedbackAnchorPayload,
   packRangeFeedback,
   resolvePendingMediaAction,
+  resolveVersionPlaybackUrl,
   setDraftPoint,
   setDraftRange,
   unpackPointFeedback,
@@ -247,5 +248,33 @@ test('resolvePendingMediaAction autoplays switched videos from 0 without autopla
       seekTime: 11.9,
       shouldPlay: false,
     },
+  )
+})
+
+test('resolveVersionPlaybackUrl prefers lightweight preview stream and falls back to master', () => {
+  assert.equal(resolveVersionPlaybackUrl('m-1', null), '')
+  assert.equal(
+    resolveVersionPlaybackUrl('m-1', {
+      id: 'vrv_1',
+      video_url: 'https://blob.test/master.mp4',
+      preview_video_url: 'https://blob.test/preview.mp4',
+    }),
+    '/api/merchants/m-1/video-review/versions/vrv_1/media?variant=preview',
+  )
+  assert.equal(
+    resolveVersionPlaybackUrl('m-1', {
+      id: 'vrv_1',
+      video_url: 'https://blob.test/master.mp4',
+      preview_video_url: null,
+    }),
+    '/api/merchants/m-1/video-review/versions/vrv_1/media?variant=master',
+  )
+  assert.equal(
+    resolveVersionPlaybackUrl('m-1', {
+      id: 'vrv_1',
+      video_url: '',
+      preview_video_url: null,
+    }),
+    '',
   )
 })

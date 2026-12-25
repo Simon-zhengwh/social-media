@@ -200,6 +200,7 @@ async def upload_version(
     request: Request,
     video: UploadFile = File(...),
     no_bgm_video: UploadFile | None = File(default=None),
+    preview_video: UploadFile | None = File(default=None),
     label: str = Form(default=""),
     change_note: str = Form(default=""),
     duration_sec: float | None = Form(default=None),
@@ -218,6 +219,7 @@ async def upload_version(
 
     video_path: Path | None = None
     no_bgm_path: Path | None = None
+    preview_path: Path | None = None
     try:
         video_path, size_bytes, sha256_hex = await _stream_upload_to_temp(
             video, max_bytes=max_bytes, suffix=suffix
@@ -228,6 +230,16 @@ async def upload_version(
             nb_suffix = Path(no_bgm_filename).suffix.lower() or ".mp4"
             no_bgm_path, _, _ = await _stream_upload_to_temp(
                 no_bgm_video, max_bytes=max_bytes, suffix=nb_suffix
+            )
+        preview_filename = ""
+        preview_content_type = "video/mp4"
+        preview_size_bytes: int | None = None
+        if preview_video is not None and (preview_video.filename or ""):
+            preview_filename = preview_video.filename or "preview.mp4"
+            preview_content_type = preview_video.content_type or "video/mp4"
+            pv_suffix = Path(preview_filename).suffix.lower() or ".mp4"
+            preview_path, preview_size_bytes, _ = await _stream_upload_to_temp(
+                preview_video, max_bytes=max_bytes, suffix=pv_suffix
             )
         return service.create_version(
             request_db(request),
@@ -250,6 +262,10 @@ async def upload_version(
             qa_snapshot=qa_obj,
             no_bgm_path=no_bgm_path,
             no_bgm_filename=no_bgm_filename,
+            preview_path=preview_path,
+            preview_filename=preview_filename,
+            preview_content_type=preview_content_type,
+            preview_size_bytes=preview_size_bytes,
             replace_version=replace_version,
         )
     finally:
@@ -257,18 +273,67 @@ async def upload_version(
             video_path.unlink(missing_ok=True)
         if no_bgm_path is not None:
             no_bgm_path.unlink(missing_ok=True)
+        if preview_path is not None:
+            preview_path.unlink(missing_ok=True)
+
+
+@router.post("/batches/{batch_ref}/items/{item_id}/versions/{version_id}/preview")
+async def upload_version_preview(
+    batch_ref: str,
+    item_id: str,
+    version_id: str,
+    request: Request,
+    preview_video: UploadFile = File(...),
+):
+    settings = request.app.state.settings
+    max_bytes = int(getattr(settings, "max_video_review_bytes", 100_000_000))
+    filename = preview_video.filename or "preview.mp4"
+    suffix = Path(filename).suffix.lower() or ".mp4"
+    preview_path: Path | None = None
+    try:
+        preview_path, size_bytes, _ = await _stream_upload_to_temp(
+            preview_video, max_bytes=max_bytes, suffix=suffix
+        )
+        return service.attach_version_preview(
+            request_db(request),
+            request_store(request),
+            merchant_id=request_merchant_id(request),
+            batch_ref=batch_ref,
+            item_id=item_id,
+            version_id=version_id,
+            preview_path=preview_path,
+            original_filename=filename,
+            content_type=preview_video.content_type or "video/mp4",
+            size_bytes=size_bytes,
+        )
+    finally:
+        if preview_path is not None:
+            preview_path.unlink(missing_ok=True)
 
 
 @router.api_route("/versions/{version_id}/media", methods=["GET", "HEAD"])
-async def get_version_media(version_id: str, request: Request, variant: str = "main"):
-    local_path, remote_url = service.get_version_media(
+async def get_version_media(version_id: str, request: Request, variant: str = "preview"):
+    local_path, remote_url, resolved_variant = service.resolve_version_media(
         request_db(request),
         request_store(request),
         version_id,
         variant=variant,
     )
+    requested_preview = (str(variant or "preview").strip().lower() or "preview") == "preview"
+    cache_control = (
+        "public, max-age=60"
+        if requested_preview and resolved_variant != "preview"
+        else "public, max-age=3600"
+    )
     if local_path is not None:
-        return FileResponse(local_path, media_type="video/mp4")
+        return FileResponse(
+            local_path,
+            media_type="video/mp4",
+            headers={
+                "X-Video-Variant": resolved_variant,
+                "Cache-Control": cache_control,
+            },
+        )
 
     upstream_headers: dict[str, str] = {"x-ms-version": "2020-10-02"}
     range_header = request.headers.get("range")
@@ -284,12 +349,12 @@ async def get_version_media(version_id: str, request: Request, variant: str = "m
             upstream = await client.head(str(remote_url), headers=upstream_headers)
         finally:
             await client.aclose()
-        out_headers = {"Accept-Ranges": "bytes"}
+        out_headers = {"Accept-Ranges": "bytes", "X-Video-Variant": resolved_variant}
         for key in ("content-type", "content-length", "content-range", "etag", "last-modified"):
             if key in upstream.headers:
                 out_headers[key] = upstream.headers[key]
         out_headers.setdefault("content-type", "video/mp4")
-        out_headers["Cache-Control"] = "public, max-age=3600"
+        out_headers["Cache-Control"] = cache_control
         return Response(status_code=upstream.status_code, headers=out_headers)
 
     try:
@@ -298,12 +363,12 @@ async def get_version_media(version_id: str, request: Request, variant: str = "m
     except Exception:
         await client.aclose()
         raise
-    out_headers = {"Accept-Ranges": "bytes"}
+    out_headers = {"Accept-Ranges": "bytes", "X-Video-Variant": resolved_variant}
     for key in ("content-type", "content-length", "content-range", "etag", "last-modified"):
         if key in upstream.headers:
             out_headers[key] = upstream.headers[key]
     out_headers.setdefault("content-type", "video/mp4")
-    out_headers["Cache-Control"] = "public, max-age=3600"
+    out_headers["Cache-Control"] = cache_control
 
     async def _stream():
         try:

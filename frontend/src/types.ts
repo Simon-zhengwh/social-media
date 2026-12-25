@@ -981,6 +981,9 @@ export type VideoReviewVersion = {
   label: string
   object_key: string
   video_url: string
+  preview_object_key?: string | null
+  preview_video_url?: string | null
+  preview_size_bytes?: number | null
   no_bgm_object_key: string | null
   no_bgm_url: string | null
   size_bytes: number

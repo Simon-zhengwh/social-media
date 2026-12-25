@@ -104,6 +104,13 @@ def _serialize_version(doc: dict[str, Any]) -> dict[str, Any]:
         "label": str(doc.get("label") or f"v{doc['version']}"),
         "object_key": str(doc.get("object_key") or ""),
         "video_url": str(doc.get("video_url") or ""),
+        "preview_object_key": doc.get("preview_object_key") or None,
+        "preview_video_url": doc.get("preview_video_url") or None,
+        "preview_size_bytes": (
+            int(doc["preview_size_bytes"])
+            if doc.get("preview_size_bytes") is not None
+            else None
+        ),
         "no_bgm_object_key": doc.get("no_bgm_object_key") or None,
         "no_bgm_url": doc.get("no_bgm_url") or None,
         "size_bytes": int(doc.get("size_bytes") or 0),
@@ -768,9 +775,11 @@ def _video_extension(filename: str) -> str:
     return ext
 
 
-def _local_media_url(merchant_id: str, version_id: str, *, variant: str = "main") -> str:
+def _local_media_url(merchant_id: str, version_id: str, *, variant: str = "master") -> str:
     base = f"/api/merchants/{quote(merchant_id, safe='')}/video-review/versions/{quote(version_id, safe='')}/media"
-    return f"{base}?variant=no_bgm" if variant == "no_bgm" else base
+    if variant in {"no_bgm", "preview", "master"}:
+        return f"{base}?variant={variant}"
+    return base
 
 
 def create_version(
@@ -795,6 +804,10 @@ def create_version(
     qa_snapshot: Any = None,
     no_bgm_path: Path | None = None,
     no_bgm_filename: str = "",
+    preview_path: Path | None = None,
+    preview_filename: str = "",
+    preview_content_type: str = "video/mp4",
+    preview_size_bytes: int | None = None,
     replace_version: int | None = None,
 ) -> dict[str, Any]:
     batch = _find_batch(db, batch_ref)
@@ -841,7 +854,11 @@ def create_version(
         raise VideoReviewError(502, "video_upload_failed", str(exc)) from exc
 
     remote_url = stored.get("url") if isinstance(stored, dict) else None
-    video_url = str(remote_url) if remote_url else _local_media_url(merchant_id, version_id)
+    video_url = (
+        str(remote_url)
+        if remote_url
+        else _local_media_url(merchant_id, version_id, variant="master")
+    )
 
     no_bgm_key = (existing_doc or {}).get("no_bgm_object_key")
     no_bgm_url = (existing_doc or {}).get("no_bgm_url")
@@ -862,6 +879,31 @@ def create_version(
             else _local_media_url(merchant_id, version_id, variant="no_bgm")
         )
 
+    preview_key = (existing_doc or {}).get("preview_object_key")
+    preview_url = (existing_doc or {}).get("preview_video_url")
+    final_preview_size = (existing_doc or {}).get("preview_size_bytes")
+    if preview_path is not None:
+        pv_ext = _video_extension(preview_filename or "preview.mp4")
+        safe_pv_ct = preview_content_type.strip().lower() if preview_content_type else "video/mp4"
+        if not safe_pv_ct.startswith("video/"):
+            safe_pv_ct = "video/mp4"
+        preview_key = (
+            f"artifacts/video-review/{batch_id}/{item_id}/"
+            f"v{version_number}-preview-{uuid.uuid4().hex[:8]}{pv_ext}"
+        )
+        try:
+            pv_stored = store.put_file(preview_key, preview_path, safe_pv_ct)
+        except ObjectStoreError as exc:
+            raise VideoReviewError(502, "video_upload_failed", str(exc)) from exc
+        pv_remote = pv_stored.get("url") if isinstance(pv_stored, dict) else None
+        preview_url = (
+            str(pv_remote)
+            if pv_remote
+            else _local_media_url(merchant_id, version_id, variant="preview")
+        )
+        stored_pv_size = pv_stored.get("size") if isinstance(pv_stored, dict) else None
+        final_preview_size = int(stored_pv_size or preview_size_bytes or 0) or None
+
     now = _now()
     final_label = label.strip() or f"v{version_number}"
     doc = {
@@ -872,6 +914,9 @@ def create_version(
         "label": final_label,
         "object_key": object_key,
         "video_url": video_url,
+        "preview_object_key": preview_key or None,
+        "preview_video_url": preview_url or None,
+        "preview_size_bytes": int(final_preview_size) if final_preview_size is not None else None,
         "no_bgm_object_key": no_bgm_key or None,
         "no_bgm_url": no_bgm_url or None,
         "size_bytes": int(stored.get("size") or size_bytes) if isinstance(stored, dict) else size_bytes,
@@ -904,30 +949,143 @@ def create_version(
     return _serialize_version(doc)
 
 
+def attach_version_preview(
+    db: Any,
+    store: Any,
+    *,
+    merchant_id: str,
+    batch_ref: str,
+    item_id: str,
+    version_id: str,
+    preview_path: Path,
+    original_filename: str,
+    content_type: str,
+    size_bytes: int,
+) -> dict[str, Any]:
+    batch = _find_batch(db, batch_ref)
+    batch_id = str(batch["_id"])
+    items = list(batch.get("items") or [])
+    if not any(str(item.get("item_id")) == item_id for item in items):
+        raise VideoReviewError(404, "item_not_found", f"批次中不存在视频条目：{item_id}")
+
+    ver_id = str(version_id or "").strip()
+    doc = db[VERSION_COLLECTION].find_one({"_id": ver_id})
+    if (
+        doc is None
+        or str(doc.get("batch_id")) != batch_id
+        or str(doc.get("item_id")) != item_id
+    ):
+        raise VideoReviewError(404, "version_not_found", "未找到视频版本")
+
+    ext = _video_extension(original_filename)
+    safe_content_type = content_type.strip().lower() if content_type else "video/mp4"
+    if not safe_content_type.startswith("video/"):
+        safe_content_type = "video/mp4"
+
+    version_number = int(doc.get("version") or 1)
+    preview_key = (
+        f"artifacts/video-review/{batch_id}/{item_id}/"
+        f"v{version_number}-preview-{uuid.uuid4().hex[:8]}{ext}"
+    )
+    try:
+        stored = store.put_file(preview_key, preview_path, safe_content_type)
+    except ObjectStoreError as exc:
+        raise VideoReviewError(502, "video_upload_failed", str(exc)) from exc
+
+    remote_url = stored.get("url") if isinstance(stored, dict) else None
+    preview_url = (
+        str(remote_url)
+        if remote_url
+        else _local_media_url(merchant_id, ver_id, variant="preview")
+    )
+    stored_size = stored.get("size") if isinstance(stored, dict) else None
+    preview_size = int(stored_size or size_bytes)
+    now = _now()
+    updates = {
+        "preview_object_key": preview_key,
+        "preview_video_url": preview_url,
+        "preview_size_bytes": preview_size,
+        "updated_at": now,
+    }
+    db[VERSION_COLLECTION].update_one({"_id": ver_id}, {"$set": updates})
+    refreshed = db[VERSION_COLLECTION].find_one({"_id": ver_id})
+    return _serialize_version(refreshed or {**doc, **updates})
+
+
+def _resolve_media_source(
+    store: Any,
+    key: str,
+    url: str,
+) -> tuple[Path | None, str | None] | None:
+    if key:
+        local_path = store.local_path(key) if hasattr(store, "local_path") else None
+        if local_path is not None and local_path.is_file():
+            return local_path, None
+    if url.startswith("http://") or url.startswith("https://"):
+        return None, url
+    return None
+
+
+def resolve_version_media(
+    db: Any,
+    store: Any,
+    version_id: str,
+    *,
+    variant: str = "preview",
+) -> tuple[Path | None, str | None, str]:
+    doc = db[VERSION_COLLECTION].find_one({"_id": str(version_id or "").strip()})
+    if doc is None:
+        raise VideoReviewError(404, "version_not_found", "未找到视频版本")
+
+    normalized = str(variant or "preview").strip().lower() or "preview"
+    if normalized == "no_bgm":
+        resolved = _resolve_media_source(
+            store,
+            str(doc.get("no_bgm_object_key") or ""),
+            str(doc.get("no_bgm_url") or ""),
+        )
+        if resolved is None:
+            raise VideoReviewError(404, "media_not_found", "该版本没有对应的视频文件")
+        return resolved[0], resolved[1], "no_bgm"
+
+    if normalized in {"master", "main"}:
+        resolved = _resolve_media_source(
+            store,
+            str(doc.get("object_key") or ""),
+            str(doc.get("video_url") or ""),
+        )
+        if resolved is None:
+            raise VideoReviewError(404, "media_not_found", "视频文件不可用")
+        return resolved[0], resolved[1], "master"
+
+    # Default / preview: serve lightweight preview when present, else fall back to master.
+    preview_resolved = _resolve_media_source(
+        store,
+        str(doc.get("preview_object_key") or ""),
+        str(doc.get("preview_video_url") or ""),
+    )
+    if preview_resolved is not None:
+        return preview_resolved[0], preview_resolved[1], "preview"
+
+    master_resolved = _resolve_media_source(
+        store,
+        str(doc.get("object_key") or ""),
+        str(doc.get("video_url") or ""),
+    )
+    if master_resolved is not None:
+        return master_resolved[0], master_resolved[1], "master"
+    raise VideoReviewError(404, "media_not_found", "视频文件不可用")
+
+
 def get_version_media(
     db: Any,
     store: Any,
     version_id: str,
     *,
-    variant: str = "main",
+    variant: str = "preview",
 ) -> tuple[Path | None, str | None]:
-    doc = db[VERSION_COLLECTION].find_one({"_id": str(version_id or "").strip()})
-    if doc is None:
-        raise VideoReviewError(404, "version_not_found", "未找到视频版本")
-    if variant == "no_bgm":
-        key = str(doc.get("no_bgm_object_key") or "")
-        url = str(doc.get("no_bgm_url") or "")
-    else:
-        key = str(doc.get("object_key") or "")
-        url = str(doc.get("video_url") or "")
-    if not key:
-        raise VideoReviewError(404, "media_not_found", "该版本没有对应的视频文件")
-    local_path = store.local_path(key) if hasattr(store, "local_path") else None
-    if local_path is not None and local_path.is_file():
-        return local_path, None
-    if url.startswith("http://") or url.startswith("https://"):
-        return None, url
-    raise VideoReviewError(404, "media_not_found", "视频文件不可用")
+    local_path, remote_url, _ = resolve_version_media(db, store, version_id, variant=variant)
+    return local_path, remote_url
 
 
 def create_feedback(

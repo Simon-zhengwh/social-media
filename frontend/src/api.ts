@@ -1745,6 +1745,23 @@ export async function uploadVideoReviewVersion(
   )
 }
 
+export async function uploadVideoReviewVersionPreview(
+  batchRef: string,
+  itemId: string,
+  versionId: string,
+  formData: FormData,
+): Promise<VideoReviewVersion> {
+  return parseResponse(
+    await apiFetch(
+      `/api/video-review/batches/${encodeURIComponent(batchRef)}/items/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}/preview`,
+      {
+        method: 'POST',
+        body: formData,
+      },
+    ),
+  )
+}
+
 export async function createVideoReviewFeedback(
   batchRef: string,
   itemId: string,

@@ -174,15 +174,19 @@ def push_single(args: argparse.Namespace) -> None:
             form["replace_version"] = str(args.replace_version)
 
         no_bgm_path = Path(args.no_bgm_video) if args.no_bgm_video else None
+        preview_path = Path(args.preview_video) if args.preview_video else None
         with video_path.open("rb") as vf:
             files: dict[str, Any] = {
                 "video": (video_path.name, vf, "video/mp4"),
             }
+            nbf = None
+            pvf = None
             if no_bgm_path and no_bgm_path.is_file():
                 nbf = no_bgm_path.open("rb")
                 files["no_bgm_video"] = (no_bgm_path.name, nbf, "video/mp4")
-            else:
-                nbf = None
+            if preview_path and preview_path.is_file():
+                pvf = preview_path.open("rb")
+                files["preview_video"] = (preview_path.name, pvf, "video/mp4")
             try:
                 ver_resp = client.post(
                     f"{api_base}/batches/{quote(args.batch_slug, safe='')}/items/{quote(args.item_id, safe='')}/versions",
@@ -193,6 +197,8 @@ def push_single(args: argparse.Namespace) -> None:
             finally:
                 if nbf is not None:
                     nbf.close()
+                if pvf is not None:
+                    pvf.close()
         if ver_resp.status_code >= 400:
             print(f"ERROR HTTP {ver_resp.status_code}: {ver_resp.text}", file=sys.stderr)
             sys.exit(1)
@@ -215,6 +221,8 @@ def push_single(args: argparse.Namespace) -> None:
                 "width": ver.get("width"),
                 "height": ver.get("height"),
                 "video_url": ver["video_url"],
+                "preview_video_url": ver.get("preview_video_url"),
+                "preview_size_bytes": ver.get("preview_size_bytes"),
                 "share_url": share_url,
             },
             ensure_ascii=False,
@@ -238,6 +246,7 @@ def main() -> None:
     parser.add_argument("--order", type=int, default=None)
     parser.add_argument("--video", required=True)
     parser.add_argument("--no-bgm-video", default="")
+    parser.add_argument("--preview-video", default="")
     parser.add_argument("--label", default="")
     parser.add_argument("--change-note", default="")
     parser.add_argument("--script-file", default="")

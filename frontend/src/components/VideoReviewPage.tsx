@@ -28,6 +28,7 @@ import {
   isRangeSegment,
   normalizeFeedbackAnchorPayload,
   resolvePendingMediaAction,
+  resolveVersionPlaybackUrl,
   roundTenth,
   setDraftPoint,
   setDraftRange,
@@ -250,6 +251,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const [isMuted, setIsMuted] = useState(false)
   const [playbackRate, setPlaybackRate] = useState<(typeof PLAYBACK_RATES)[number]>(1)
   const [currentTime, setCurrentTime] = useState(0)
+  const currentTimeRef = useRef(0)
   const [mediaDuration, setMediaDuration] = useState(0)
   const [pulseState, setPulseState] = useState<'play' | 'pause' | null>(null)
   const pulseTimerRef = useRef<number | null>(null)
@@ -441,10 +443,10 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     return itemFeedback
   }, [itemFeedback, feedbackFilter])
 
-  const playbackUrl = useMemo(() => {
-    if (!activeVersion) return ''
-    return `/api/merchants/${encodeURIComponent(merchantId)}/video-review/versions/${encodeURIComponent(activeVersion.id)}/media`
-  }, [activeVersion, merchantId])
+  const playbackUrl = useMemo(
+    () => resolveVersionPlaybackUrl(merchantId, activeVersion),
+    [activeVersion, merchantId],
+  )
 
   const seekTo = useCallback(
     (seconds: number, opts?: { autoPlay?: boolean }) => {
@@ -453,11 +455,13 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       if (el) {
         const target = el.duration > 0 ? Math.min(clamped, Math.max(0, el.duration - 0.02)) : clamped
         el.currentTime = target
+        currentTimeRef.current = target
         setCurrentTime(target)
         if (opts?.autoPlay) {
           void el.play().catch(() => undefined)
         }
       } else {
+        currentTimeRef.current = clamped
         setCurrentTime(clamped)
       }
     },
@@ -500,20 +504,25 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
         togglePlay()
       } else if (event.key === 'ArrowLeft') {
         event.preventDefault()
-        const next = Math.max(0, currentTime - 0.5)
+        const el = videoRef.current
+        const base = el && Number.isFinite(el.currentTime) ? el.currentTime : currentTimeRef.current
+        const next = Math.max(0, base - 0.5)
         seekTo(next)
       } else if (event.key === 'ArrowRight') {
         event.preventDefault()
-        const next = effectiveDuration > 0 ? Math.min(effectiveDuration, currentTime + 0.5) : currentTime + 0.5
+        const el = videoRef.current
+        const base = el && Number.isFinite(el.currentTime) ? el.currentTime : currentTimeRef.current
+        const next = effectiveDuration > 0 ? Math.min(effectiveDuration, base + 0.5) : base + 0.5
         seekTo(next)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [confirmDelete, togglePlay, currentTime, effectiveDuration, seekTo])
+  }, [confirmDelete, togglePlay, effectiveDuration, seekTo])
 
   const resetPlayerForSwitch = (nextDuration = 0) => {
     setIsPlaying(false)
+    currentTimeRef.current = 0
     setCurrentTime(0)
     setDraftAnchor(null)
     setPreviewLoopRange(null)
@@ -587,6 +596,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       const { seekTime, shouldPlay } = resolvePendingMediaAction(pending, el.duration)
       if (seekTime != null) {
         el.currentTime = seekTime
+        currentTimeRef.current = seekTime
         setCurrentTime(seekTime)
       }
       if (shouldPlay) {
@@ -625,9 +635,14 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     const t = el.currentTime
     if (activeLoopRange && loopRange && !el.paused && t >= activeLoopRange.end) {
       el.currentTime = activeLoopRange.start
+      currentTimeRef.current = activeLoopRange.start
       setCurrentTime(activeLoopRange.start)
       return
     }
+    if (!el.paused && Math.abs(t - currentTimeRef.current) < 0.05) {
+      return
+    }
+    currentTimeRef.current = t
     setCurrentTime(t)
   }
 
@@ -1261,7 +1276,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
             highlightedId={highlightedId}
             hoveredFeedbackId={hoveredFeedbackId}
             disabled={effectiveDuration <= 0}
-            onSeek={(sec, opts) => seekTo(sec, opts)}
+            onSeek={seekTo}
             onDoubleClickPoint={handleTimelineDoubleClick}
             onSelectRange={handleSelectRange}
             onUpdateAnchor={handleUpdateAnchor}
