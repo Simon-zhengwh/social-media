@@ -94,13 +94,39 @@ export function isRangeSegment(seg: { start_sec: number; end_sec?: number | null
   return seg.end_sec != null && seg.end_sec > seg.start_sec
 }
 
-export function isRangeFeedback(
-  fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'end_sec' | 'segments'>,
+export function isOverallFeedback(
+  fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'segments' | 'is_overall'>,
 ): boolean {
+  if (fb.is_overall === true) return true
+  if (Array.isArray(fb.segments)) {
+    if (fb.segments.length > 0) return false
+    if (fb.timestamp_sec == null) return true
+  }
+  return fb.timestamp_sec == null
+}
+
+export function compareFeedbackOrder(
+  a: Pick<VideoReviewFeedback, 'timestamp_sec' | 'segments' | 'is_overall' | 'created_at'>,
+  b: Pick<VideoReviewFeedback, 'timestamp_sec' | 'segments' | 'is_overall' | 'created_at'>,
+): number {
+  const aOverall = isOverallFeedback(a)
+  const bOverall = isOverallFeedback(b)
+  if (aOverall !== bOverall) return aOverall ? -1 : 1
+  if (!aOverall && !bOverall) {
+    const diff = (a.timestamp_sec ?? 0) - (b.timestamp_sec ?? 0)
+    if (diff !== 0) return diff
+  }
+  return (a.created_at ?? '').localeCompare(b.created_at ?? '')
+}
+
+export function isRangeFeedback(
+  fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'end_sec' | 'segments' | 'is_overall'>,
+): boolean {
+  if (isOverallFeedback(fb)) return false
   if (Array.isArray(fb.segments) && fb.segments.length > 0) {
     return fb.segments.some((seg) => isRangeSegment(seg))
   }
-  return fb.end_sec != null && fb.end_sec > fb.timestamp_sec
+  return fb.timestamp_sec != null && fb.end_sec != null && fb.end_sec > fb.timestamp_sec
 }
 
 export function sortSegments<T extends { start_sec: number; end_sec: number | null }>(
@@ -126,7 +152,7 @@ export function sortDraftSegments(segments: DraftSegment[]): DraftSegment[] {
 }
 
 export function getFeedbackSegments(
-  fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'end_sec' | 'segments'>,
+  fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'end_sec' | 'segments' | 'is_overall'>,
 ): VideoReviewSegment[] {
   if (Array.isArray(fb.segments) && fb.segments.length > 0) {
     const normalized = fb.segments.map((seg) => {
@@ -139,16 +165,20 @@ export function getFeedbackSegments(
     })
     return sortSegments(normalized)
   }
-  const start = roundTenth(fb.timestamp_sec)
+  if (isOverallFeedback(fb)) {
+    return []
+  }
+  const start = roundTenth(fb.timestamp_sec ?? 0)
   const end = fb.end_sec != null ? roundTenth(fb.end_sec) : null
   return [{ start_sec: start, end_sec: end != null && end > start ? end : null }]
 }
 
 export function normalizeFeedbackSegmentsPayload(
   draftSegments: DraftSegment[],
-  fallbackPointSec: number,
+  fallbackPointSec?: number | null,
 ): VideoReviewSegment[] {
   if (draftSegments.length === 0) {
+    if (fallbackPointSec == null) return []
     return [{ start_sec: roundTenth(fallbackPointSec), end_sec: null }]
   }
   const mapped = draftSegments.map((seg) => {

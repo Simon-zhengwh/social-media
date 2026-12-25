@@ -4,11 +4,13 @@ import test from 'node:test'
 import {
   buildRulerTicks,
   clampTime,
+  compareFeedbackOrder,
   findAvailableRangeAt,
   formatTime,
   formatTimeRange,
   formatTimeRangeCompact,
   getFeedbackSegments,
+  isOverallFeedback,
   isRangeFeedback,
   normalizeFeedbackSegmentsPayload,
   packRangeFeedback,
@@ -19,9 +21,10 @@ import type { VideoReviewFeedback, VideoReviewSegment } from '../src/types.ts'
 
 function makeFeedback(
   id: string,
-  timestamp_sec: number,
+  timestamp_sec: number | null,
   end_sec: number | null,
   segments?: VideoReviewSegment[],
+  extra?: Partial<VideoReviewFeedback>,
 ): VideoReviewFeedback {
   return {
     id,
@@ -39,6 +42,7 @@ function makeFeedback(
     status: 'open',
     created_at: null,
     updated_at: null,
+    ...extra,
   }
 }
 
@@ -150,4 +154,49 @@ test('sortDraftSegments and normalizeFeedbackSegmentsPayload sort and handle fal
   assert.deepEqual(normalizeFeedbackSegmentsPayload([], 4.74), [
     { start_sec: 4.7, end_sec: null },
   ])
+  assert.deepEqual(normalizeFeedbackSegmentsPayload([]), [])
+  assert.deepEqual(normalizeFeedbackSegmentsPayload([], null), [])
+})
+
+test('overall feedback skips timeline markers, sorts first, and preserves 0.0s legacy points', () => {
+  const overall = makeFeedback('ov1', null, null, [], {
+    is_overall: true,
+    created_at: '2026-12-25T10:02:00Z',
+  })
+  const overallEarlier = makeFeedback('ov0', null, null, [], {
+    created_at: '2026-12-25T10:01:00Z',
+  })
+  const legacyZero = makeFeedback('zero', 0, null, undefined, {
+    created_at: '2026-12-25T10:00:00Z',
+  })
+  const timed = makeFeedback('t3', 3.2, 5.0, [{ start_sec: 3.2, end_sec: 5.0 }], {
+    created_at: '2026-12-25T10:00:30Z',
+  })
+
+  assert.equal(isOverallFeedback(overall), true)
+  assert.equal(isOverallFeedback(overallEarlier), true)
+  assert.equal(isOverallFeedback(legacyZero), false)
+  assert.equal(isOverallFeedback(timed), false)
+  assert.equal(isRangeFeedback(overall), false)
+  assert.deepEqual(getFeedbackSegments(overall), [])
+  assert.deepEqual(getFeedbackSegments(legacyZero), [{ start_sec: 0, end_sec: null }])
+
+  // Timeline helpers must not emit dots or bars for overall feedback
+  const points = unpackPointFeedback([overall, overallEarlier, legacyZero, timed])
+  assert.deepEqual(
+    points.map((p) => ({ id: p.feedback.id, sec: p.sec })),
+    [{ id: 'zero', sec: 0 }],
+  )
+  const packed = packRangeFeedback([overall, overallEarlier, legacyZero, timed], 3)
+  assert.deepEqual(
+    packed.ranges.map((r) => r.feedback.id),
+    ['t3'],
+  )
+
+  // List sort places overall first (by created_at), then 0.0s, then 3.2s
+  const sorted = [timed, overall, legacyZero, overallEarlier].sort(compareFeedbackOrder)
+  assert.deepEqual(
+    sorted.map((f) => f.id),
+    ['ov0', 'ov1', 'zero', 't3'],
+  )
 })

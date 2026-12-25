@@ -19,11 +19,13 @@ import ConfirmDialog from './ConfirmDialog'
 import VideoReviewTimeline, { type TimeRange } from './VideoReviewTimeline'
 import {
   clampTime,
+  compareFeedbackOrder,
   findAvailableRangeAt,
   formatTime,
   formatTimeRange,
   formatTimeRangeCompact,
   getFeedbackSegments,
+  isOverallFeedback,
   isRangeSegment,
   MAX_FEEDBACK_SEGMENTS,
   normalizeFeedbackSegmentsPayload,
@@ -253,7 +255,6 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
 
   // Timeline selection & highlighting
   const segmentSeqRef = useRef(0)
-  const [pinnedTime, setPinnedTime] = useState(0)
   const [draftSegments, setDraftSegments] = useState<DraftSegment[]>([])
   const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null)
   const [previewLoopRange, setPreviewLoopRange] = useState<TimeRange | null>(null)
@@ -433,7 +434,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     if (!activeItem) return []
     return allFeedback
       .filter((fb) => fb.batch_id === activeItem.batch_id && fb.item_id === activeItem.item_id)
-      .sort((a, b) => a.timestamp_sec - b.timestamp_sec || (a.created_at ?? '').localeCompare(b.created_at ?? ''))
+      .sort(compareFeedbackOrder)
   }, [allFeedback, activeItem])
 
   const openFeedbackCount = useMemo(
@@ -454,7 +455,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   }, [activeVersion, merchantId])
 
   const seekTo = useCallback(
-    (seconds: number, opts?: { autoPlay?: boolean; keepAnchor?: boolean }) => {
+    (seconds: number, opts?: { autoPlay?: boolean }) => {
       const clamped = effectiveDuration > 0 ? clampTime(seconds, effectiveDuration) : roundTenth(seconds)
       const el = videoRef.current
       if (el) {
@@ -466,9 +467,6 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
         }
       } else {
         setCurrentTime(clamped)
-      }
-      if (!opts?.keepAnchor) {
-        setPinnedTime(clamped)
       }
     },
     [effectiveDuration],
@@ -524,7 +522,6 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const resetPlayerForSwitch = (nextDuration = 0) => {
     setIsPlaying(false)
     setCurrentTime(0)
-    setPinnedTime(0)
     setDraftSegments([])
     setActiveSegmentId(null)
     setPreviewLoopRange(null)
@@ -610,7 +607,6 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       setDraftSegments((prev) => sortDraftSegments([...prev, { id, start: s, end: e }]))
       setActiveSegmentId(id)
       setPreviewLoopRange(null)
-      setPinnedTime(s)
     },
     [effectiveDuration, draftSegments.length, nextSegmentId, showToast],
   )
@@ -627,13 +623,12 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     setDraftSegments((prev) => sortDraftSegments([...prev, { id, start: slot.start, end: slot.end }]))
     setActiveSegmentId(id)
     setPreviewLoopRange(null)
-    setPinnedTime(slot.start)
-    seekTo(slot.start, { keepAnchor: true })
+    seekTo(slot.start)
   }, [effectiveDuration, draftSegments, currentTime, nextSegmentId, showToast, seekTo])
 
   const handleAddPointAtPlayhead = useCallback(() => {
     if (effectiveDuration <= 0) return
-    const sec = clampTime(draftSegments.length === 0 ? pinnedTime : currentTime, effectiveDuration)
+    const sec = clampTime(currentTime, effectiveDuration)
     const exists = draftSegments.some((seg) => seg.end == null && seg.start === sec)
     if (exists) {
       showToast(`已包含 ${formatTime(sec)}`)
@@ -648,8 +643,21 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     setActiveSegmentId(id)
     setPreviewLoopRange(null)
     setLoopRange(false)
-    setPinnedTime(sec)
-  }, [effectiveDuration, draftSegments, pinnedTime, currentTime, nextSegmentId, showToast])
+  }, [effectiveDuration, draftSegments, currentTime, nextSegmentId, showToast])
+
+  const handleSelectPointOnTimeline = useCallback(
+    (sec: number) => {
+      if (effectiveDuration <= 0) return
+      const clamped = clampTime(sec, effectiveDuration)
+      const id = nextSegmentId()
+      setDraftSegments([{ id, start: clamped, end: null }])
+      setActiveSegmentId(id)
+      setPreviewLoopRange(null)
+      setLoopRange(false)
+      setHighlightedId(null)
+    },
+    [effectiveDuration, nextSegmentId],
+  )
 
   const handleUpdateSegment = useCallback(
     (id: string, start: number, end: number | null) => {
@@ -658,7 +666,6 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       )
       setActiveSegmentId(id)
       setPreviewLoopRange(null)
-      setPinnedTime(start)
     },
     [],
   )
@@ -670,9 +677,8 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       setActiveSegmentId(id)
       setPreviewLoopRange(null)
       if (target.end == null) setLoopRange(false)
-      setPinnedTime(target.start)
       if (seek) {
-        seekTo(target.start, { keepAnchor: true })
+        seekTo(target.start)
       }
     },
     [draftSegments, seekTo],
@@ -685,7 +691,6 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
         if (next.length === 0) {
           setActiveSegmentId(null)
           setLoopRange(false)
-          setPinnedTime(roundTenth(currentTime))
         } else if (activeSegmentId === id) {
           setActiveSegmentId(next[0].id)
           if (next[0].end == null) setLoopRange(false)
@@ -693,28 +698,25 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
         return next
       })
     },
-    [activeSegmentId, currentTime],
+    [activeSegmentId],
   )
 
   const handleClearSegments = useCallback(() => {
     setDraftSegments([])
     setActiveSegmentId(null)
     setLoopRange(false)
-    setPinnedTime(roundTenth(currentTime))
-  }, [currentTime])
+  }, [])
 
   const handleFeedbackSegmentClick = (fb: VideoReviewFeedback, segment: VideoReviewSegment) => {
     const start = roundTenth(segment.start_sec)
     if (isRangeSegment(segment)) {
       const end = roundTenth(segment.end_sec ?? segment.start_sec)
       setPreviewLoopRange({ start, end })
-      setPinnedTime(start)
-      seekTo(start, { autoPlay: true, keepAnchor: true })
+      seekTo(start, { autoPlay: true })
     } else {
       setPreviewLoopRange(null)
       setLoopRange(false)
-      setPinnedTime(start)
-      seekTo(start, { autoPlay: true, keepAnchor: true })
+      seekTo(start, { autoPlay: true })
     }
     setHighlightedId(fb.id)
     window.setTimeout(() => {
@@ -779,14 +781,14 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       showToast('请先填写你的昵称，或去 AM 登录')
       return
     }
-    const segmentsPayload = normalizeFeedbackSegmentsPayload(draftSegments, pinnedTime)
-    const firstSeg = segmentsPayload[0]
+    const segmentsPayload = normalizeFeedbackSegmentsPayload(draftSegments)
+    const firstSeg = segmentsPayload[0] ?? null
     setSubmitting(true)
     try {
       const created = await createVideoReviewFeedback(activeItem.batch_id, activeItem.item_id, {
         version_id: activeVersion?.id,
-        timestamp_sec: firstSeg.start_sec,
-        end_sec: firstSeg.end_sec,
+        timestamp_sec: firstSeg ? firstSeg.start_sec : null,
+        end_sec: firstSeg ? firstSeg.end_sec : null,
         segments: segmentsPayload,
         ...(viewer.authenticated ? {} : { author_name: trimmedGuest }),
         category_tags: selectedTags,
@@ -802,11 +804,13 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       setLoopRange(false)
       setHighlightedId(created.id)
       showToast(
-        segmentsPayload.length > 1
-          ? `已添加 ${segmentsPayload.length} 处意见`
-          : firstSeg.end_sec != null
-            ? '已添加区间意见'
-            : '已添加打点意见',
+        segmentsPayload.length === 0
+          ? '已添加全篇意见'
+          : segmentsPayload.length > 1
+            ? `已添加 ${segmentsPayload.length} 处意见`
+            : firstSeg?.end_sec != null
+              ? '已添加区间意见'
+              : '已添加打点意见',
       )
       await refreshAfterMutation()
       window.setTimeout(() => {
@@ -855,7 +859,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       ? `针对已选 ${draftSegments.length} 处写同一条意见，Enter 发送…`
       : activeDraftSegment
         ? `在 ${formatTimeRange(activeDraftSegment.start, activeDraftSegment.end)} 写意见，Enter 发送…`
-        : `在 ${formatTime(pinnedTime)} 写意见，Enter 发送（在轨道拖选可多选）…`
+        : '输入全篇修改意见，Enter 发送（点轨道/拖选可指定时间）…'
 
   const avatarLetter = viewer.authenticated
     ? (viewer.user_name.trim()[0] ?? '我').toUpperCase()
@@ -1226,12 +1230,8 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
             highlightedId={highlightedId}
             hoveredFeedbackId={hoveredFeedbackId}
             disabled={effectiveDuration <= 0}
-            onSeek={(sec, opts) => seekTo(sec, { ...opts, keepAnchor: true })}
-            onSelectPoint={(sec) => {
-              setPinnedTime(roundTenth(sec))
-              setPreviewLoopRange(null)
-              setHighlightedId(null)
-            }}
+            onSeek={(sec, opts) => seekTo(sec, opts)}
+            onSelectPoint={handleSelectPointOnTimeline}
             onActivateSegment={handleActivateSegment}
             onAddRange={handleAddRange}
             onUpdateSegment={handleUpdateSegment}
@@ -1270,14 +1270,14 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
               <div className="vr-empty-guide">
                 <p className="vr-empty-title">还没有意见</p>
                 <ol className="vr-guide-steps">
-                  <li><span>1</span>点轨道跳帧，按住拖选可连续多选区间</li>
-                  <li><span>2</span>在下方写下修改意见</li>
-                  <li><span>3</span>按 Enter 直接发送</li>
+                  <li><span>1</span>直接写全篇意见，或点轨道/拖选指定时间</li>
+                  <li><span>2</span>按 Enter 直接发送</li>
                 </ol>
               </div>
             ) : (
               <ul className="vr-fb-list">
                 {filteredFeedback.map((fb) => {
+                  const overall = isOverallFeedback(fb)
                   const segs = getFeedbackSegments(fb)
                   const isResolved = fb.status === 'resolved'
                   const isRule = fb.scope === 'long_term_rule'
@@ -1295,23 +1295,27 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
                       }
                     >
                       <div className="vr-fb-row-top">
-                        <div className="vr-fb-tc-group">
-                          {segs.map((seg, idx) => {
-                            const isSegRange = isRangeSegment(seg)
-                            return (
-                              <button
-                                key={`${fb.id}-tc-${idx}`}
-                                type="button"
-                                className={`vr-fb-tc${isSegRange ? ' is-range' : ''}${isRule ? ' is-rule' : ''}`}
-                                title={isSegRange ? '跳转并设为可循环预览区间' : '跳转到该时间点'}
-                                onClick={() => handleFeedbackSegmentClick(fb, seg)}
-                              >
-                                {isSegRange ? '↔ ' : '● '}
-                                {formatTimeRangeCompact(seg.start_sec, seg.end_sec)}
-                              </button>
-                            )
-                          })}
-                        </div>
+                        {overall || segs.length === 0 ? (
+                          <span className={`vr-fb-overall${isRule ? ' is-rule' : ''}`}>全篇</span>
+                        ) : (
+                          <div className="vr-fb-tc-group">
+                            {segs.map((seg, idx) => {
+                              const isSegRange = isRangeSegment(seg)
+                              return (
+                                <button
+                                  key={`${fb.id}-tc-${idx}`}
+                                  type="button"
+                                  className={`vr-fb-tc${isSegRange ? ' is-range' : ''}${isRule ? ' is-rule' : ''}`}
+                                  title={isSegRange ? '跳转并设为可循环预览区间' : '跳转到该时间点'}
+                                  onClick={() => handleFeedbackSegmentClick(fb, seg)}
+                                >
+                                  {isSegRange ? '↔ ' : '● '}
+                                  {formatTimeRangeCompact(seg.start_sec, seg.end_sec)}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
                         <strong className="vr-fb-author">
                           {fb.author_name}
                           {fb.author_is_authenticated ? (
@@ -1364,17 +1368,15 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
               <div className="vr-anchor-group">
                 {draftSegments.length === 0 ? (
                   <>
-                    <span className="vr-anchor-pill">
-                      ● {formatTime(pinnedTime)}
-                    </span>
+                    <span className="vr-anchor-pill is-overall">全篇</span>
                     <button
                       type="button"
                       className="vr-anchor-action"
                       disabled={effectiveDuration <= 0}
                       onClick={handleAddPointAtPlayhead}
-                      title="固定此秒以便继续多选其他时间点或区间"
+                      title="标记当前播放秒数"
                     >
-                      + 加此秒
+                      + 标记当前秒
                     </button>
                     <button
                       type="button"
@@ -1567,10 +1569,14 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       {confirmDelete ? (
         <ConfirmDialog
           title="删除审片意见"
-          description={`确定删除 ${confirmDelete.author_name} 在 ${
-            confirmDelete.timecode_label ||
-            formatTimeRange(confirmDelete.timestamp_sec, confirmDelete.end_sec)
-          } 的意见？`}
+          description={
+            isOverallFeedback(confirmDelete)
+              ? `确定删除 ${confirmDelete.author_name} 的全篇意见？`
+              : `确定删除 ${confirmDelete.author_name} 在 ${
+                  confirmDelete.timecode_label ||
+                  formatTimeRange(confirmDelete.timestamp_sec ?? 0, confirmDelete.end_sec)
+                } 的意见？`
+          }
           confirmLabel="删除"
           busy={busyFeedbackId === confirmDelete.id}
           onConfirm={() => void handleConfirmDelete()}

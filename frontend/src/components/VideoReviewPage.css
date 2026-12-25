@@ -1428,6 +1428,23 @@
   color: #b45309;
 }
 
+.vr-fb-overall {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #eef2ff;
+  color: #3730a3;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.vr-fb-overall.is-rule {
+  background: #fef3c7;
+  color: #b45309;
+}
+
 .vr-fb-author {
   display: inline-flex;
   align-items: center;
@@ -1666,6 +1683,12 @@
 
 .vr-anchor-pill.is-range {
   background: #6d28d9;
+}
+
+.vr-anchor-pill.is-overall {
+  background: #eef2ff;
+  color: #3730a3;
+  font-family: inherit;
 }
 
 .vr-anchor-action {

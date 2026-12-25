@@ -1084,8 +1084,9 @@ export type VideoReviewFeedback = {
   item_id: string
   version_id: string
   version: number
-  timestamp_sec: number
+  timestamp_sec: number | null
   end_sec: number | null
+  is_overall?: boolean
   is_range?: boolean
   segments?: VideoReviewSegment[]
   segment_count?: number

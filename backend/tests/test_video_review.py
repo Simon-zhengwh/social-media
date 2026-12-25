@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -702,18 +703,39 @@ def test_multi_segment_feedback_sorting_validation_legacy_compat_and_export(tmp_
     )
     assert too_many.status_code == 400
 
-    missing_anchor = client.post(
+    # Missing anchor creates overall (whole-video) feedback cleanly
+    overall_create = client.post(
         "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
-        json={"version_id": v1["id"], "author_name": "A", "comment": "missing"},
+        json={"version_id": v1["id"], "author_name": "A", "comment": "整条节奏偏慢"},
     )
-    assert missing_anchor.status_code == 400
+    assert overall_create.status_code == 201
+    overall_body = overall_create.json()
+    assert overall_body["is_overall"] is True
+    assert overall_body["timestamp_sec"] is None
+    assert overall_body["end_sec"] is None
+    assert overall_body["segments"] == []
+    assert overall_body["segment_count"] == 0
+    assert overall_body["timecode_labels"] == []
+    assert overall_body["timecode_label"] == "全篇"
+    client.delete(f"/api/merchants/merchant-1/video-review/feedback/{overall_body['id']}")
 
-    # 6. Patch segments updates and re-sorts cleanly; empty list rejected
+    # Setting end_sec without start timestamp is still rejected
+    bad_orphan_end = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={"version_id": v1["id"], "end_sec": 3.0, "author_name": "A", "comment": "bad end"},
+    )
+    assert bad_orphan_end.status_code == 400
+
+    # 6. Patch segments updates and re-sorts cleanly; empty list converts to overall and back
     empty_patch = client.patch(
         f"/api/merchants/merchant-1/video-review/feedback/{fb['id']}",
         json={"segments": []},
     )
-    assert empty_patch.status_code == 400
+    assert empty_patch.status_code == 200
+    assert empty_patch.json()["is_overall"] is True
+    assert empty_patch.json()["timestamp_sec"] is None
+    assert empty_patch.json()["segments"] == []
+    assert empty_patch.json()["timecode_label"] == "全篇"
 
     patch_ok = client.patch(
         f"/api/merchants/merchant-1/video-review/feedback/{fb['id']}",
@@ -919,4 +941,173 @@ def test_flat_videos_endpoint_merges_batches_sorts_desc_and_exports(client: Test
     # Unknown item_id returns 404
     missing = client.get("/api/merchants/merchant-1/video-review/export?item_id=nonexistent")
     assert missing.status_code == 404
+
+
+def test_overall_feedback_crud_sorting_export_and_legacy_zero_second_compat(tmp_path: Path):
+    db = _FakeDb()
+    settings = Settings(storage_dir=str(tmp_path / "storage"), max_video_review_bytes=1_000_000)
+    store = LocalObjectStore(settings.storage_path / "objects")
+    app = FastAPI()
+    app.state.db = db
+    app.state.store = store
+    app.state.settings = settings
+    app.state.merchant_id = "merchant-1"
+
+    @app.exception_handler(service.VideoReviewError)
+    async def _handle(_, exc: service.VideoReviewError):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
+    app.include_router(video_review_route.router, prefix="/api/merchants/{merchant_id}")
+    client = TestClient(app)
+
+    batch = client.post(
+        "/api/merchants/merchant-1/video-review/batches",
+        json={
+            "slug": "overall-batch",
+            "title": "Overall Feedback Batch",
+            "items": [{"item_id": "001", "title": "001"}],
+        },
+    ).json()
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"0" * 256
+    v1 = client.post(
+        "/api/merchants/merchant-1/video-review/batches/overall-batch/items/001/versions",
+        data={"label": "v1", "duration_sec": "15.0"},
+        files={"video": ("001.mp4", fake_mp4, "video/mp4")},
+    ).json()
+
+    # Legacy DB document explicitly anchored at 0.0s (without segments) must stay timed point, NOT overall
+    db.video_review_feedback.insert_one(
+        {
+            "_id": "vrf_legacy_zero",
+            "batch_id": batch["id"],
+            "item_id": "001",
+            "version_id": v1["id"],
+            "version": 1,
+            "timestamp_sec": 0.0,
+            "end_sec": None,
+            "author_name": "历史同事",
+            "category_tags": [],
+            "scope": "this_video",
+            "comment": "第 0 秒首帧太暗",
+            "status": "open",
+            "created_at": datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc),
+        }
+    )
+
+    # Timed point feedback at 4.5s
+    fb_timed = client.post(
+        "/api/merchants/merchant-1/video-review/batches/overall-batch/items/001/feedback",
+        json={
+            "version_id": v1["id"],
+            "timestamp_sec": 4.5,
+            "author_name": "小王",
+            "comment": "4.5 秒切换生硬",
+        },
+    ).json()
+    assert fb_timed["is_overall"] is False
+
+    # Overall feedback with explicit empty segments + null timestamp AND long_term_rule scope
+    fb_overall_rule = client.post(
+        "/api/merchants/merchant-1/video-review/batches/overall-batch/items/001/feedback",
+        json={
+            "version_id": v1["id"],
+            "timestamp_sec": None,
+            "end_sec": None,
+            "segments": [],
+            "author_name": "小李",
+            "scope": "long_term_rule",
+            "category_tags": ["BGM/声音"],
+            "comment": "全片 BGM 降 3dB，以后统一照此执行",
+        },
+    )
+    assert fb_overall_rule.status_code == 201
+    overall_rule = fb_overall_rule.json()
+    assert overall_rule["is_overall"] is True
+    assert overall_rule["scope"] == "long_term_rule"
+    assert overall_rule["timestamp_sec"] is None
+    assert overall_rule["end_sec"] is None
+    assert overall_rule["segments"] == []
+    assert overall_rule["timecode_label"] == "全篇"
+    assert overall_rule["timecode_labels"] == []
+
+    # Overall feedback with this_video scope (omitted timestamp/segments)
+    fb_overall_vid = client.post(
+        "/api/merchants/merchant-1/video-review/batches/overall-batch/items/001/feedback",
+        json={
+            "version_id": v1["id"],
+            "author_name": "小陈",
+            "scope": "this_video",
+            "comment": "整体氛围不错，节奏再紧凑一点",
+        },
+    )
+    assert fb_overall_vid.status_code == 201
+    overall_vid = fb_overall_vid.json()
+    assert overall_vid["is_overall"] is True
+    assert overall_vid["scope"] == "this_video"
+
+    # Mixed sorting across /videos, /batches/{ref}, /batches/{ref}/export, /export:
+    # Overall feedback leads, followed by 0.0s legacy point, then 4.5s timed point
+    expected_ids = [overall_rule["id"], overall_vid["id"], "vrf_legacy_zero", fb_timed["id"]]
+
+    videos_resp = client.get("/api/merchants/merchant-1/video-review/videos").json()
+    assert [row["id"] for row in videos_resp["feedback"]] == expected_ids
+
+    batch_resp = client.get("/api/merchants/merchant-1/video-review/batches/overall-batch").json()
+    assert [row["id"] for row in batch_resp["feedback"]] == expected_ids
+
+    batch_exp = client.get("/api/merchants/merchant-1/video-review/batches/overall-batch/export").json()
+    assert [row["id"] for row in batch_exp["items"][0]["feedback"]] == expected_ids
+
+    flat_exp = client.get("/api/merchants/merchant-1/video-review/export?item_id=001").json()
+    exported_fbs = flat_exp["items"][0]["feedback"]
+    assert [row["id"] for row in exported_fbs] == expected_ids
+    assert exported_fbs[0]["is_overall"] is True
+    assert exported_fbs[0]["segments"] == []
+    assert exported_fbs[0]["timestamp_sec"] is None
+    assert exported_fbs[2]["id"] == "vrf_legacy_zero"
+    assert exported_fbs[2]["is_overall"] is False
+    assert exported_fbs[2]["timestamp_sec"] == 0.0
+    assert exported_fbs[2]["segments"] == [{"start_sec": 0.0, "end_sec": None}]
+    assert exported_fbs[2]["timecode_label"] == "00:00.0"
+
+    # Long-term rules export includes overall long_term_rule cleanly
+    rules_exp = client.get("/api/merchants/merchant-1/video-review/export-rules").json()
+    assert rules_exp["total_rules"] == 1
+    assert rules_exp["long_term_rules"][0]["id"] == overall_rule["id"]
+    assert rules_exp["long_term_rules"][0]["is_overall"] is True
+
+    # Toggle overall -> timed -> overall via PATCH
+    to_timed = client.patch(
+        f"/api/merchants/merchant-1/video-review/feedback/{overall_vid['id']}",
+        json={"timestamp_sec": 2.0, "end_sec": 5.0},
+    )
+    assert to_timed.status_code == 200
+    assert to_timed.json()["is_overall"] is False
+    assert to_timed.json()["segments"] == [{"start_sec": 2.0, "end_sec": 5.0}]
+
+    back_overall = client.patch(
+        f"/api/merchants/merchant-1/video-review/feedback/{overall_vid['id']}",
+        json={"timestamp_sec": None},
+    )
+    assert back_overall.status_code == 200
+    assert back_overall.json()["is_overall"] is True
+    assert back_overall.json()["timestamp_sec"] is None
+    assert back_overall.json()["segments"] == []
+
+    # Invalid patch: setting end_sec alone on overall feedback rejected
+    bad_patch = client.patch(
+        f"/api/merchants/merchant-1/video-review/feedback/{overall_vid['id']}",
+        json={"end_sec": 4.0},
+    )
+    assert bad_patch.status_code == 400
+
+    # Delete overall feedback works cleanly
+    del_resp = client.delete(f"/api/merchants/merchant-1/video-review/feedback/{overall_vid['id']}")
+    assert del_resp.status_code == 200
+
 

@@ -207,8 +207,12 @@ def _segment_sort_key(seg: dict[str, float | None]) -> tuple[float, int, float]:
 def _validate_segments(
     raw_segments: list[Any],
     duration_sec: float | None = None,
+    *,
+    allow_empty: bool = False,
 ) -> list[dict[str, float | None]]:
     if len(raw_segments) == 0:
+        if allow_empty:
+            return []
         raise VideoReviewError(400, "invalid_time_range", "至少需要 1 个时间点或时间区间")
     if len(raw_segments) > MAX_FEEDBACK_SEGMENTS:
         raise VideoReviewError(
@@ -262,7 +266,10 @@ def _normalize_persisted_segments(doc: dict[str, Any]) -> list[dict[str, float |
             parsed.sort(key=_segment_sort_key)
             return parsed
 
-    timestamp_sec = max(0.0, round(float(doc.get("timestamp_sec") or 0.0), 1))
+    raw_ts = doc.get("timestamp_sec")
+    if raw_ts is None:
+        return []
+    timestamp_sec = max(0.0, round(float(raw_ts), 1))
     raw_end = doc.get("end_sec")
     end_sec = None
     if raw_end is not None:
@@ -302,18 +309,38 @@ def _validate_end_sec(
     return end_sec
 
 
+def _feedback_time_sort_key(fb: dict[str, Any]) -> tuple[int, float, str]:
+    ts = fb.get("timestamp_sec")
+    is_overall = bool(fb.get("is_overall")) or ts is None
+    return (
+        0 if is_overall else 1,
+        0.0 if is_overall else float(ts),
+        str(fb.get("created_at") or ""),
+    )
+
+
 def _serialize_feedback(doc: dict[str, Any]) -> dict[str, Any]:
     segments = _normalize_persisted_segments(doc)
-    timestamp_sec = float(segments[0]["start_sec"] or 0.0)
-    end_sec = segments[0]["end_sec"]
-    is_range = any(seg["end_sec"] is not None for seg in segments)
-    segment_count = len(segments)
-    is_multi_segment = segment_count > 1
-    timecode_labels = [
-        _format_segment_label(float(seg["start_sec"] or 0.0), seg["end_sec"])
-        for seg in segments
-    ]
-    timecode_label = " / ".join(timecode_labels)
+    is_overall = len(segments) == 0
+    if is_overall:
+        timestamp_sec: float | None = None
+        end_sec: float | None = None
+        is_range = False
+        segment_count = 0
+        is_multi_segment = False
+        timecode_labels: list[str] = []
+        timecode_label = "全篇"
+    else:
+        timestamp_sec = float(segments[0]["start_sec"] or 0.0)
+        end_sec = segments[0]["end_sec"]
+        is_range = any(seg["end_sec"] is not None for seg in segments)
+        segment_count = len(segments)
+        is_multi_segment = segment_count > 1
+        timecode_labels = [
+            _format_segment_label(float(seg["start_sec"] or 0.0), seg["end_sec"])
+            for seg in segments
+        ]
+        timecode_label = " / ".join(timecode_labels)
     author_id = str(doc.get("author_id") or "").strip() or "anonymous"
     author_is_authenticated = bool(
         doc["author_is_authenticated"]
@@ -328,6 +355,7 @@ def _serialize_feedback(doc: dict[str, Any]) -> dict[str, Any]:
         "version": int(doc.get("version") or 1),
         "timestamp_sec": timestamp_sec,
         "end_sec": end_sec,
+        "is_overall": is_overall,
         "is_range": is_range,
         "segments": segments,
         "segment_count": segment_count,
@@ -527,7 +555,7 @@ def list_videos(db: Any) -> dict[str, Any]:
         key=lambda item: (0, -num) if (num := _extract_video_number(item)) is not None else (1, 0)
     )
     feedback_all.sort(
-        key=lambda fb: (fb["batch_id"], fb["item_id"], fb["timestamp_sec"], fb["created_at"] or "")
+        key=lambda fb: (fb["batch_id"], fb["item_id"], *_feedback_time_sort_key(fb))
     )
 
     open_total = sum(1 for fb in feedback_all if fb["status"] == "open")
@@ -633,7 +661,7 @@ def get_batch_detail(db: Any, batch_ref: str) -> dict[str, Any]:
 
     feedback_docs = list(db[FEEDBACK_COLLECTION].find({"batch_id": batch_id}).sort("created_at", -1))
     feedback_list = [_serialize_feedback(fb) for fb in feedback_docs]
-    feedback_list.sort(key=lambda fb: (fb["item_id"], fb["timestamp_sec"], fb["created_at"] or ""))
+    feedback_list.sort(key=lambda fb: (fb["item_id"], *_feedback_time_sort_key(fb)))
 
     open_by_item: dict[str, int] = {}
     rules_by_item: dict[str, int] = {}
@@ -922,14 +950,18 @@ def create_feedback(
     raw_segments = payload.get("segments")
     if isinstance(raw_segments, list) and len(raw_segments) > 0:
         segments = _validate_segments(raw_segments, duration_sec)
-        timestamp_sec = float(segments[0]["start_sec"] or 0.0)
-        end_sec = segments[0]["end_sec"]
-    else:
-        if payload.get("timestamp_sec") is None:
-            raise VideoReviewError(400, "invalid_time_range", "请提供 timestamp_sec 或非空 segments")
+        timestamp_sec: float | None = float(segments[0]["start_sec"] or 0.0)
+        end_sec: float | None = segments[0]["end_sec"]
+    elif payload.get("timestamp_sec") is not None:
         timestamp_sec = max(0.0, round(float(payload.get("timestamp_sec") or 0.0), 1))
         end_sec = _validate_end_sec(timestamp_sec, payload.get("end_sec"), duration_sec)
         segments = [{"start_sec": timestamp_sec, "end_sec": end_sec}]
+    else:
+        if payload.get("end_sec") is not None:
+            raise VideoReviewError(400, "invalid_time_range", "设置区间结束时间时必须同时提供开始时间")
+        segments = []
+        timestamp_sec = None
+        end_sec = None
     now = _now()
     doc = {
         "_id": f"vrf_{uuid.uuid4().hex[:12]}",
@@ -993,44 +1025,62 @@ def update_feedback(db: Any, feedback_id: str, payload: dict[str, Any]) -> dict[
                 duration_sec = float(ver_doc["duration_sec"])
 
     if "segments" in payload and payload.get("segments") is not None:
-        segments = _validate_segments(list(payload["segments"]), duration_sec)
+        segments = _validate_segments(list(payload["segments"]), duration_sec, allow_empty=True)
         updates["segments"] = segments
-        updates["timestamp_sec"] = float(segments[0]["start_sec"] or 0.0)
-        updates["end_sec"] = segments[0]["end_sec"]
+        if segments:
+            updates["timestamp_sec"] = float(segments[0]["start_sec"] or 0.0)
+            updates["end_sec"] = segments[0]["end_sec"]
+        else:
+            updates["timestamp_sec"] = None
+            updates["end_sec"] = None
+    elif "timestamp_sec" in payload and payload.get("timestamp_sec") is None:
+        if payload.get("end_sec") is not None:
+            raise VideoReviewError(400, "invalid_time_range", "清空时间点为全篇意见时不能同时设置结束时间")
+        updates["segments"] = []
+        updates["timestamp_sec"] = None
+        updates["end_sec"] = None
     else:
         if payload.get("timestamp_sec") is not None:
             updates["timestamp_sec"] = max(0.0, round(float(payload["timestamp_sec"]), 1))
-        effective_start = float(
-            updates.get("timestamp_sec", round(float(doc.get("timestamp_sec") or 0.0), 1))
-        )
         if "end_sec" in payload or "timestamp_sec" in updates:
-            if "end_sec" in payload:
-                effective_end = _validate_end_sec(
-                    effective_start, payload.get("end_sec"), duration_sec
-                )
+            existing_raw_ts = doc.get("timestamp_sec")
+            if "timestamp_sec" not in updates and existing_raw_ts is None:
+                if payload.get("end_sec") is not None:
+                    raise VideoReviewError(400, "invalid_time_range", "全篇意见设置区间需同时提供开始时间")
+                updates["segments"] = []
+                updates["timestamp_sec"] = None
+                updates["end_sec"] = None
             else:
-                existing_end = doc.get("end_sec")
-                effective_end = (
-                    round(float(existing_end), 1)
-                    if existing_end is not None and round(float(existing_end), 1) > effective_start
-                    else None
+                effective_start = float(
+                    updates.get("timestamp_sec", round(float(existing_raw_ts or 0.0), 1))
                 )
-            existing_segments = _normalize_persisted_segments(doc)
-            if len(existing_segments) > 1:
-                updated_segments = [
-                    {"start_sec": effective_start, "end_sec": effective_end},
-                    *existing_segments[1:],
-                ]
-                updated_segments.sort(key=_segment_sort_key)
-                updates["segments"] = updated_segments
-                updates["timestamp_sec"] = float(updated_segments[0]["start_sec"] or 0.0)
-                updates["end_sec"] = updated_segments[0]["end_sec"]
-            else:
-                updates["timestamp_sec"] = effective_start
-                updates["end_sec"] = effective_end
-                updates["segments"] = [
-                    {"start_sec": effective_start, "end_sec": effective_end}
-                ]
+                if "end_sec" in payload:
+                    effective_end = _validate_end_sec(
+                        effective_start, payload.get("end_sec"), duration_sec
+                    )
+                else:
+                    existing_end = doc.get("end_sec")
+                    effective_end = (
+                        round(float(existing_end), 1)
+                        if existing_end is not None and round(float(existing_end), 1) > effective_start
+                        else None
+                    )
+                existing_segments = _normalize_persisted_segments(doc)
+                if len(existing_segments) > 1:
+                    updated_segments = [
+                        {"start_sec": effective_start, "end_sec": effective_end},
+                        *existing_segments[1:],
+                    ]
+                    updated_segments.sort(key=_segment_sort_key)
+                    updates["segments"] = updated_segments
+                    updates["timestamp_sec"] = float(updated_segments[0]["start_sec"] or 0.0)
+                    updates["end_sec"] = updated_segments[0]["end_sec"]
+                else:
+                    updates["timestamp_sec"] = effective_start
+                    updates["end_sec"] = effective_end
+                    updates["segments"] = [
+                        {"start_sec": effective_start, "end_sec": effective_end}
+                    ]
     db[FEEDBACK_COLLECTION].update_one({"_id": doc["_id"]}, {"$set": updates})
     refreshed = db[FEEDBACK_COLLECTION].find_one({"_id": doc["_id"]})
     return _serialize_feedback(refreshed or {**doc, **updates})
@@ -1065,7 +1115,7 @@ def export_batch(db: Any, merchant_id: str, batch_ref: str) -> dict[str, Any]:
     for item in detail["items"]:
         item_fb = sorted(
             feedback_by_item.get(item["item_id"], []),
-            key=lambda row: (row["timestamp_sec"], row["created_at"] or ""),
+            key=_feedback_time_sort_key,
         )
         items_export.append(
             {
@@ -1153,7 +1203,7 @@ def export_videos(
         key = (item["batch_id"], item["item_id"])
         item_fb = sorted(
             feedback_by_key.get(key, []),
-            key=lambda row: (row["timestamp_sec"], row["created_at"] or ""),
+            key=_feedback_time_sort_key,
         )
         items_export.append(
             {

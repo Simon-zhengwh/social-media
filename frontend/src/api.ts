@@ -1750,7 +1750,7 @@ export async function createVideoReviewFeedback(
   itemId: string,
   payload: {
     version_id?: string
-    timestamp_sec?: number
+    timestamp_sec?: number | null
     end_sec?: number | null
     segments?: Array<{ start_sec: number; end_sec?: number | null }>
     author_name?: string
@@ -1778,7 +1778,7 @@ export async function updateVideoReviewFeedback(
     scope?: VideoReviewScope
     comment?: string
     category_tags?: string[]
-    timestamp_sec?: number
+    timestamp_sec?: number | null
     end_sec?: number | null
     segments?: Array<{ start_sec: number; end_sec?: number | null }>
   },
