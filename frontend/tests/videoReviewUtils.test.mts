@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  appendDraftPoint,
   buildRulerTicks,
   clampTime,
   compareFeedbackOrder,
@@ -14,6 +15,7 @@ import {
   isRangeFeedback,
   normalizeFeedbackSegmentsPayload,
   packRangeFeedback,
+  resolvePendingMediaAction,
   sortDraftSegments,
   unpackPointFeedback,
 } from '../src/components/videoReviewUtils.ts'
@@ -199,4 +201,81 @@ test('overall feedback skips timeline markers, sorts first, and preserves 0.0s l
     sorted.map((f) => f.id),
     ['ov0', 'ov1', 'zero', 't3'],
   )
+})
+
+test('resolvePendingMediaAction autoplays switched videos from 0 without autoplaying initial load', () => {
+  // Initial page open: no pending action -> do not seek or autoplay
+  assert.deepEqual(resolvePendingMediaAction(null, 18.5), {
+    seekTime: null,
+    shouldPlay: false,
+  })
+
+  // Switching to another video from left rail / mobile switcher -> reset to 0 and autoplay
+  assert.deepEqual(resolvePendingMediaAction({ kind: 'autoplay' }, 18.5), {
+    seekTime: 0,
+    shouldPlay: true,
+  })
+
+  // Switching v1 <-> v2 while playing -> preserve timestamp and resume playback
+  assert.deepEqual(
+    resolvePendingMediaAction({ kind: 'restore_version', time: 6.4, resume: true }, 18.5),
+    {
+      seekTime: 6.4,
+      shouldPlay: true,
+    },
+  )
+
+  // Switching v1 <-> v2 while paused -> preserve timestamp (clamped) and stay paused
+  assert.deepEqual(
+    resolvePendingMediaAction({ kind: 'restore_version', time: 25.0, resume: false }, 12.0),
+    {
+      seekTime: 11.9,
+      shouldPlay: false,
+    },
+  )
+})
+
+test('appendDraftPoint marks from overall, appends sorted without overwriting, deduplicates, and replaces transient click', () => {
+  // From overall (empty) -> creates first point rounded to 1 decimal
+  const first = appendDraftPoint([], 5.24, 20, 'seg-1')
+  assert.equal(first.status, 'added')
+  assert.equal(first.sec, 5.2)
+  assert.equal(first.activeId, 'seg-1')
+  assert.deepEqual(first.segments, [{ id: 'seg-1', start: 5.2, end: null }])
+
+  // Appending to existing range/point keeps existing entries and sorts ascending
+  const withRange = [
+    { id: 'r1', start: 2.0, end: 4.5 },
+    { id: 'seg-1', start: 5.2, end: null },
+  ]
+  const second = appendDraftPoint(withRange, 1.36, 20, 'seg-2')
+  assert.equal(second.status, 'added')
+  assert.equal(second.sec, 1.4)
+  assert.deepEqual(
+    second.segments.map((s) => [s.id, s.start, s.end]),
+    [
+      ['seg-2', 1.4, null],
+      ['r1', 2.0, 4.5],
+      ['seg-1', 5.2, null],
+    ],
+  )
+
+  // Duplicate point does not overwrite or duplicate
+  const dup = appendDraftPoint(second.segments, 5.21, 20, 'seg-dup')
+  assert.equal(dup.status, 'duplicate')
+  assert.equal(dup.activeId, 'seg-1')
+  assert.equal(dup.segments.length, 3)
+
+  // Double-click after first click on empty track replaces the transient click cleanly (even with 1px jitter)
+  const replaced = appendDraftPoint([{ id: 't1', start: 8.4, end: null }], 8.5, 20, 'seg-new', {
+    replaceTransientSec: 8.4,
+  })
+  assert.equal(replaced.status, 'added')
+  assert.equal(replaced.sec, 8.5)
+  assert.deepEqual(replaced.segments, [{ id: 't1', start: 8.5, end: null }])
+
+  // Respects maxSegments limit
+  const limited = appendDraftPoint(second.segments, 9.0, 20, 'seg-limit', { maxSegments: 3 })
+  assert.equal(limited.status, 'limit')
+  assert.equal(limited.segments.length, 3)
 })

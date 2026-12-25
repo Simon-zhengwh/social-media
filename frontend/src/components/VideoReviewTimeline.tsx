@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import type { PointerEvent as ReactPointerEvent } from 'react'
+import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 
 import type { VideoReviewFeedback, VideoReviewSegment } from '../types'
 import {
@@ -31,6 +31,7 @@ type Props = {
   disabled?: boolean
   onSeek: (sec: number, opts?: { autoPlay?: boolean }) => void
   onSelectPoint: (sec: number) => void
+  onDoubleClickPoint?: (sec: number, opts?: { replaceSec?: number | null }) => void
   onActivateSegment: (id: string, seek?: boolean) => void
   onAddRange: (start: number, end: number) => void
   onUpdateSegment: (id: string, start: number, end: number | null) => void
@@ -99,6 +100,7 @@ export default function VideoReviewTimeline({
   disabled = false,
   onSeek,
   onSelectPoint,
+  onDoubleClickPoint,
   onActivateSegment,
   onAddRange,
   onUpdateSegment,
@@ -109,6 +111,7 @@ export default function VideoReviewTimeline({
 }: Props) {
   const trackRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<DragMode | null>(null)
+  const lastEmptyTrackClickRef = useRef<{ time: number; sec: number } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [previewRange, setPreviewRange] = useState<TimeRange | null>(null)
   const [hoveredEntry, setHoveredEntry] = useState<{
@@ -308,6 +311,7 @@ export default function VideoReviewTimeline({
       } else {
         const sec = clientXToSec(event.clientX)
         if (segments.length === 0) {
+          lastEmptyTrackClickRef.current = { time: event.timeStamp, sec }
           onSelectPoint(sec)
         }
         onSeek(sec)
@@ -318,6 +322,16 @@ export default function VideoReviewTimeline({
     if ((active.kind === 'move' || active.kind === 'move-point') && !active.dragged) {
       onActivateSegment(active.segmentId, true)
     }
+  }
+
+  const handleTrackDoubleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (disabled || safeDuration <= 0 || !onDoubleClickPoint) return
+    const sec = clientXToSec(event.clientX)
+    const lastEmpty = lastEmptyTrackClickRef.current
+    const replaceSec =
+      lastEmpty && event.timeStamp - lastEmpty.time <= 600 ? lastEmpty.sec : null
+    lastEmptyTrackClickRef.current = null
+    onDoubleClickPoint(sec, { replaceSec })
   }
 
   const playheadPct = pct(currentTime)
@@ -399,7 +413,7 @@ export default function VideoReviewTimeline({
           className="vrt-surface"
           role="slider"
           tabIndex={0}
-          aria-label="视频时间轴轨道（单击跳转，按住拖拽可连续多选多个区间）"
+          aria-label="视频时间轴轨道（单击跳转，双击标记时间点，按住拖拽可连续多选多个区间）"
           aria-valuemin={0}
           aria-valuemax={Math.round(safeDuration)}
           aria-valuenow={Math.round(currentTime)}
@@ -407,6 +421,7 @@ export default function VideoReviewTimeline({
           onPointerMove={handlePointerMove}
           onPointerUp={finishDrag}
           onPointerCancel={finishDrag}
+          onDoubleClick={handleTrackDoubleClick}
         >
           <div className="vrt-scrub-layer">
             <div className="vrt-ruler" aria-hidden="true">
@@ -445,6 +460,7 @@ export default function VideoReviewTimeline({
                         className="vrt-handle is-in"
                         aria-label={`调整区间起点 ${formatTime(seg.start)}`}
                         onPointerDown={(event) => handleHandleInDown(event, seg)}
+                        onDoubleClick={(event) => event.stopPropagation()}
                       >
                         <span aria-hidden="true" />
                       </button>
@@ -453,6 +469,7 @@ export default function VideoReviewTimeline({
                         className="vrt-handle is-out"
                         aria-label={`调整区间终点 ${formatTime(seg.end)}`}
                         onPointerDown={(event) => handleHandleOutDown(event, seg)}
+                        onDoubleClick={(event) => event.stopPropagation()}
                       >
                         <span aria-hidden="true" />
                       </button>
@@ -461,6 +478,7 @@ export default function VideoReviewTimeline({
                         className="vrt-seg-remove"
                         aria-label={`删除区间 ${formatTimeRangeCompact(seg.start, seg.end)}`}
                         onPointerDown={(event) => event.stopPropagation()}
+                        onDoubleClick={(event) => event.stopPropagation()}
                         onClick={(event) => {
                           event.stopPropagation()
                           onRemoveSegment(seg.id)
@@ -492,6 +510,7 @@ export default function VideoReviewTimeline({
                         tabIndex={-1}
                         aria-label={`移除时间点 ${formatTime(seg.start)}`}
                         onPointerDown={(event) => event.stopPropagation()}
+                        onDoubleClick={(event) => event.stopPropagation()}
                         onClick={(event) => {
                           event.stopPropagation()
                           onRemoveSegment(seg.id)
@@ -539,6 +558,7 @@ export default function VideoReviewTimeline({
                       }}
                       aria-label={`区间意见 ${formatTimeRange(entry.start, entry.end)} ${fb.comment}`}
                       onPointerDown={(event) => event.stopPropagation()}
+                      onDoubleClick={(event) => event.stopPropagation()}
                       onMouseEnter={() => {
                         onHoverFeedback(fb.id)
                         setHoveredEntry({
@@ -573,6 +593,7 @@ export default function VideoReviewTimeline({
                       style={{ left: `${left}%` }}
                       aria-label={`意见 ${formatTime(entry.sec)} ${fb.comment}`}
                       onPointerDown={(event) => event.stopPropagation()}
+                      onDoubleClick={(event) => event.stopPropagation()}
                       onMouseEnter={() => {
                         onHoverFeedback(fb.id)
                         setHoveredEntry({

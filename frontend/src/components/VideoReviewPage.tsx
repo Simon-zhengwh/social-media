@@ -18,6 +18,7 @@ import type {
 import ConfirmDialog from './ConfirmDialog'
 import VideoReviewTimeline, { type TimeRange } from './VideoReviewTimeline'
 import {
+  appendDraftPoint,
   clampTime,
   compareFeedbackOrder,
   findAvailableRangeAt,
@@ -29,9 +30,11 @@ import {
   isRangeSegment,
   MAX_FEEDBACK_SEGMENTS,
   normalizeFeedbackSegmentsPayload,
+  resolvePendingMediaAction,
   roundTenth,
   sortDraftSegments,
   type DraftSegment,
+  type PendingMediaAction,
 } from './videoReviewUtils'
 import './VideoReviewPage.css'
 
@@ -244,7 +247,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const stageRef = useRef<HTMLDivElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const commentRef = useRef<HTMLTextAreaElement>(null)
-  const pendingSeekRef = useRef<{ time: number; resume: boolean } | null>(null)
+  const pendingMediaActionRef = useRef<PendingMediaAction | null>(null)
   const [isPlaying, setIsPlaying] = useState(false)
   const [isMuted, setIsMuted] = useState(false)
   const [playbackRate, setPlaybackRate] = useState<(typeof PLAYBACK_RATES)[number]>(1)
@@ -338,7 +341,10 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
 
   const loadVideos = useCallback(
     async (opts?: { preserveKey?: string; preserveVersionId?: string; initial?: boolean }) => {
-      if (opts?.initial) setLoading(true)
+      if (opts?.initial) {
+        pendingMediaActionRef.current = null
+        setLoading(true)
+      }
       try {
         const data = await listVideoReviewVideos()
         setItems(data.items)
@@ -481,6 +487,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const togglePlay = useCallback(() => {
     const el = videoRef.current
     if (!el || !playbackUrl) return
+    pendingMediaActionRef.current = null
     if (el.paused) {
       if (
         activeLoopRange &&
@@ -533,10 +540,31 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
 
   const handleSelectItem = (item: VideoReviewFlatItem) => {
     const key = itemKey(item)
-    if (key === activeKey) return
-    setActiveKey(key)
+    if (key === activeKey) {
+      const el = videoRef.current
+      if (el && el.paused && playbackUrl) {
+        pendingMediaActionRef.current = null
+        const playPromise = el.play()
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              if (videoRef.current === el && !el.paused) {
+                setIsPlaying(true)
+              }
+            })
+            .catch(() => {
+              if (videoRef.current === el) {
+                setIsPlaying(false)
+              }
+            })
+        }
+      }
+      return
+    }
     const nextVer =
       item.versions.find((v) => v.id === item.current_version_id) ?? item.versions[0] ?? null
+    pendingMediaActionRef.current = nextVer ? { kind: 'autoplay' } : null
+    setActiveKey(key)
     setActiveVersionId(nextVer?.id ?? '')
     resetPlayerForSwitch(nextVer?.duration_sec ?? 0)
     syncUrlItem(item.item_id)
@@ -553,14 +581,48 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const handleSwitchVersion = (version: VideoReviewVersion) => {
     if (version.id === activeVersion?.id) return
     const el = videoRef.current
-    if (el) {
-      pendingSeekRef.current = {
-        time: Number.isFinite(el.currentTime) ? el.currentTime : 0,
-        resume: !el.paused,
-      }
-    }
+    pendingMediaActionRef.current = el
+      ? {
+          kind: 'restore_version',
+          time: Number.isFinite(el.currentTime) ? el.currentTime : 0,
+          resume: !el.paused,
+        }
+      : null
     setActiveVersionId(version.id)
   }
+
+  const consumePendingMediaAction = useCallback(
+    (el: HTMLVideoElement | null) => {
+      if (!el) return
+      const pending = pendingMediaActionRef.current
+      if (!pending) return
+      pendingMediaActionRef.current = null
+      el.playbackRate = playbackRate
+      el.muted = isMuted
+      const { seekTime, shouldPlay } = resolvePendingMediaAction(pending, el.duration)
+      if (seekTime != null) {
+        el.currentTime = seekTime
+        setCurrentTime(seekTime)
+      }
+      if (shouldPlay) {
+        const playPromise = el.play()
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              if (videoRef.current === el && !el.paused) {
+                setIsPlaying(true)
+              }
+            })
+            .catch(() => {
+              if (videoRef.current === el) {
+                setIsPlaying(false)
+              }
+            })
+        }
+      }
+    },
+    [playbackRate, isMuted],
+  )
 
   const handleLoadedMetadata = () => {
     const el = videoRef.current
@@ -570,16 +632,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     if (Number.isFinite(el.duration) && el.duration > 0) {
       setMediaDuration(el.duration)
     }
-    const pending = pendingSeekRef.current
-    if (pending) {
-      pendingSeekRef.current = null
-      const clamped = el.duration > 0 ? Math.min(pending.time, Math.max(0, el.duration - 0.1)) : pending.time
-      el.currentTime = clamped
-      setCurrentTime(clamped)
-      if (pending.resume) {
-        void el.play().catch(() => undefined)
-      }
-    }
+    consumePendingMediaAction(el)
   }
 
   const handleTimeUpdate = (event: React.SyntheticEvent<HTMLVideoElement>) => {
@@ -626,21 +679,80 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     seekTo(slot.start)
   }, [effectiveDuration, draftSegments, currentTime, nextSegmentId, showToast, seekTo])
 
+  const markPointAndFocus = useCallback(
+    (rawSec: number, opts?: { replaceTransientSec?: number | null }) => {
+      if (effectiveDuration <= 0) return
+      const result = appendDraftPoint(draftSegments, rawSec, effectiveDuration, nextSegmentId(), {
+        replaceTransientSec: opts?.replaceTransientSec ?? null,
+      })
+      if (result.status === 'limit') {
+        showToast(`单条意见最多支持 ${MAX_FEEDBACK_SEGMENTS} 个时间段`)
+      } else {
+        setDraftSegments(result.segments)
+        setActiveSegmentId(result.activeId)
+        setPreviewLoopRange(null)
+        setLoopRange(false)
+        setHighlightedId(null)
+        showToast(
+          result.status === 'duplicate'
+            ? `已包含 ${formatTime(result.sec)}`
+            : `已标记 ${formatTime(result.sec)}`,
+        )
+      }
+      commentRef.current?.focus()
+    },
+    [effectiveDuration, draftSegments, nextSegmentId, showToast],
+  )
+
+  const handleStageDoubleClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (event.target instanceof HTMLElement && event.target.closest('button')) return
+      if (!playbackUrl || effectiveDuration <= 0) return
+      pendingMediaActionRef.current = null
+      const el = videoRef.current
+      if (el && !el.paused) {
+        el.pause()
+      }
+      setIsPlaying(false)
+      if (pulseTimerRef.current) {
+        window.clearTimeout(pulseTimerRef.current)
+        pulseTimerRef.current = null
+      }
+      setPulseState(null)
+      const rawSec = el && Number.isFinite(el.currentTime) ? el.currentTime : currentTime
+      markPointAndFocus(rawSec)
+    },
+    [playbackUrl, effectiveDuration, currentTime, markPointAndFocus],
+  )
+
+  const handleTimelineDoubleClick = useCallback(
+    (sec: number, opts?: { replaceSec?: number | null }) => {
+      if (effectiveDuration <= 0) return
+      pendingMediaActionRef.current = null
+      const el = videoRef.current
+      if (el && !el.paused) {
+        el.pause()
+      }
+      setIsPlaying(false)
+      seekTo(sec)
+      markPointAndFocus(sec, { replaceTransientSec: opts?.replaceSec ?? null })
+    },
+    [effectiveDuration, seekTo, markPointAndFocus],
+  )
+
   const handleAddPointAtPlayhead = useCallback(() => {
     if (effectiveDuration <= 0) return
-    const sec = clampTime(currentTime, effectiveDuration)
-    const exists = draftSegments.some((seg) => seg.end == null && seg.start === sec)
-    if (exists) {
-      showToast(`已包含 ${formatTime(sec)}`)
+    const result = appendDraftPoint(draftSegments, currentTime, effectiveDuration, nextSegmentId())
+    if (result.status === 'duplicate') {
+      showToast(`已包含 ${formatTime(result.sec)}`)
       return
     }
-    if (draftSegments.length >= MAX_FEEDBACK_SEGMENTS) {
+    if (result.status === 'limit') {
       showToast(`单条意见最多支持 ${MAX_FEEDBACK_SEGMENTS} 个时间段`)
       return
     }
-    const id = nextSegmentId()
-    setDraftSegments((prev) => sortDraftSegments([...prev, { id, start: sec, end: null }]))
-    setActiveSegmentId(id)
+    setDraftSegments(result.segments)
+    setActiveSegmentId(result.activeId)
     setPreviewLoopRange(null)
     setLoopRange(false)
   }, [effectiveDuration, draftSegments, currentTime, nextSegmentId, showToast])
@@ -1034,10 +1146,11 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
                       tabIndex={0}
                       aria-current={isActive ? 'true' : undefined}
                       onClick={() => {
-                        if (!isActive) handleSelectItem(item)
+                        handleSelectItem(item)
                       }}
                       onKeyDown={(event) => {
-                        if ((event.key === 'Enter' || event.key === ' ') && !isActive) {
+                        if (event.target !== event.currentTarget) return
+                        if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault()
                           handleSelectItem(item)
                         }
@@ -1095,7 +1208,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
         ) : null}
 
         <div className="vr-cinema" ref={stageRef}>
-          <div className="vr-stage" onClick={togglePlay}>
+          <div className="vr-stage" onClick={togglePlay} onDoubleClick={handleStageDoubleClick}>
             {railCollapsed ? (
               <button
                 type="button"
@@ -1106,6 +1219,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
                   event.stopPropagation()
                   setRailCollapsed(false)
                 }}
+                onDoubleClick={(event) => event.stopPropagation()}
               >
                 <PanelLeftIcon />
               </button>
@@ -1121,8 +1235,12 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
                   playsInline
                   preload="metadata"
                   onLoadedMetadata={handleLoadedMetadata}
+                  onLoadedData={() => consumePendingMediaAction(videoRef.current)}
+                  onCanPlay={() => consumePendingMediaAction(videoRef.current)}
                   onTimeUpdate={handleTimeUpdate}
-                  onPlay={() => setIsPlaying(true)}
+                  onPlay={(event) => {
+                    if (!event.currentTarget.paused) setIsPlaying(true)
+                  }}
                   onPause={() => setIsPlaying(false)}
                   onEnded={() => setIsPlaying(false)}
                   onDurationChange={(event) => {
@@ -1232,6 +1350,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
             disabled={effectiveDuration <= 0}
             onSeek={(sec, opts) => seekTo(sec, opts)}
             onSelectPoint={handleSelectPointOnTimeline}
+            onDoubleClickPoint={handleTimelineDoubleClick}
             onActivateSegment={handleActivateSegment}
             onAddRange={handleAddRange}
             onUpdateSegment={handleUpdateSegment}

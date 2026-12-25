@@ -8,6 +8,26 @@ export type DraftSegment = {
   end: number | null
 }
 
+export type PendingMediaAction =
+  | { kind: 'autoplay' }
+  | { kind: 'restore_version'; time: number; resume: boolean }
+
+export function resolvePendingMediaAction(
+  pending: PendingMediaAction | null,
+  duration: number,
+): { seekTime: number | null; shouldPlay: boolean } {
+  if (!pending) {
+    return { seekTime: null, shouldPlay: false }
+  }
+  if (pending.kind === 'autoplay') {
+    return { seekTime: 0, shouldPlay: true }
+  }
+  const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0
+  const safeTime = Number.isFinite(pending.time) ? Math.max(0, pending.time) : 0
+  const clamped = safeDuration > 0 ? Math.min(safeTime, Math.max(0, safeDuration - 0.1)) : safeTime
+  return { seekTime: clamped, shouldPlay: pending.resume }
+}
+
 export function roundTenth(seconds: number): number {
   return Math.round(Math.max(0, seconds) * 10) / 10
 }
@@ -149,6 +169,41 @@ export function sortDraftSegments(segments: DraftSegment[]): DraftSegment[] {
     if (aHasEnd !== bHasEnd) return aHasEnd - bHasEnd
     return (a.end ?? 0) - (b.end ?? 0)
   })
+}
+
+export type AppendPointResult =
+  | { status: 'added'; sec: number; segments: DraftSegment[]; activeId: string }
+  | { status: 'duplicate'; sec: number; segments: DraftSegment[]; activeId: string }
+  | { status: 'limit'; sec: number; segments: DraftSegment[]; activeId: string | null }
+
+export function appendDraftPoint(
+  existing: DraftSegment[],
+  rawSec: number,
+  duration: number,
+  newId: string,
+  opts?: { maxSegments?: number; replaceTransientSec?: number | null },
+): AppendPointResult {
+  const maxSegments = opts?.maxSegments ?? MAX_FEEDBACK_SEGMENTS
+  const sec = clampTime(rawSec, duration)
+  const replaceSec = opts?.replaceTransientSec
+  if (
+    replaceSec != null &&
+    existing.length === 1 &&
+    existing[0].end == null &&
+    existing[0].start === replaceSec
+  ) {
+    const updated: DraftSegment = { ...existing[0], start: sec, end: null }
+    return { status: 'added', sec, segments: [updated], activeId: updated.id }
+  }
+  const duplicate = existing.find((seg) => seg.end == null && seg.start === sec)
+  if (duplicate) {
+    return { status: 'duplicate', sec, segments: existing, activeId: duplicate.id }
+  }
+  if (existing.length >= maxSegments) {
+    return { status: 'limit', sec, segments: existing, activeId: existing[0]?.id ?? null }
+  }
+  const next = sortDraftSegments([...existing, { id: newId, start: sec, end: null }])
+  return { status: 'added', sec, segments: next, activeId: newId }
 }
 
 export function getFeedbackSegments(
