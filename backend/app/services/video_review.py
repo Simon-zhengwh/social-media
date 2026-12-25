@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ ALLOWED_BATCH_STATUSES = frozenset({"open", "approved", "archived"})
 ALLOWED_FEEDBACK_SCOPES = frozenset({"this_video", "long_term_rule"})
 ALLOWED_FEEDBACK_STATUSES = frozenset({"open", "resolved", "wontfix"})
 ALLOWED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".webm"})
+MAX_FEEDBACK_SEGMENTS = 20
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
 ITEM_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$")
 
@@ -127,6 +129,152 @@ def _format_timecode(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}.{tenths}"
 
 
+def _format_segment_label(start_sec: float, end_sec: float | None) -> str:
+    if end_sec is not None and end_sec > start_sec:
+        return f"{_format_timecode(start_sec)} - {_format_timecode(end_sec)}"
+    return _format_timecode(start_sec)
+
+
+def _normalize_single_segment_value(
+    raw_start: Any,
+    raw_end: Any,
+    duration_sec: float | None = None,
+    *,
+    strict_range: bool = True,
+) -> dict[str, float | None]:
+    try:
+        start_val = float(raw_start)
+    except (TypeError, ValueError) as exc:
+        raise VideoReviewError(400, "invalid_time_range", "时间点格式无效") from exc
+    if not math.isfinite(start_val) or start_val < 0:
+        raise VideoReviewError(400, "invalid_time_range", "开始时间不能小于 0")
+    start_sec = round(start_val, 1)
+
+    end_sec: float | None = None
+    if raw_end is not None:
+        try:
+            end_val = float(raw_end)
+        except (TypeError, ValueError) as exc:
+            raise VideoReviewError(400, "invalid_time_range", "结束时间格式无效") from exc
+        if not math.isfinite(end_val) or end_val < 0:
+            raise VideoReviewError(400, "invalid_time_range", "结束时间不能小于 0")
+        if end_val <= start_val and strict_range:
+            raise VideoReviewError(400, "invalid_time_range", "区间结束时间必须大于开始时间")
+        end_sec = round(end_val, 1)
+        if end_sec == start_sec:
+            if strict_range:
+                raise VideoReviewError(400, "invalid_time_range", "区间结束时间必须大于开始时间")
+            end_sec = None
+        elif end_sec < start_sec:
+            raise VideoReviewError(400, "invalid_time_range", "区间结束时间必须大于开始时间")
+
+    if duration_sec is not None and duration_sec > 0:
+        max_dur = round(float(duration_sec), 1)
+        if start_sec > max_dur + 0.2:
+            raise VideoReviewError(
+                400,
+                "invalid_time_range",
+                f"时间点不能超过视频时长（{_format_timecode(max_dur)}）",
+            )
+        if start_sec > max_dur:
+            start_sec = max_dur
+        if end_sec is not None:
+            if end_sec > max_dur + 0.2:
+                raise VideoReviewError(
+                    400,
+                    "invalid_time_range",
+                    f"区间结束时间不能超过视频时长（{_format_timecode(max_dur)}）",
+                )
+            if end_sec > max_dur:
+                end_sec = max_dur
+            if end_sec <= start_sec:
+                if strict_range:
+                    raise VideoReviewError(400, "invalid_time_range", "区间结束时间必须大于开始时间")
+                end_sec = None
+
+    return {"start_sec": start_sec, "end_sec": end_sec}
+
+
+def _segment_sort_key(seg: dict[str, float | None]) -> tuple[float, int, float]:
+    end_sec = seg.get("end_sec")
+    return (
+        float(seg.get("start_sec") or 0.0),
+        0 if end_sec is None else 1,
+        float(end_sec) if end_sec is not None else 0.0,
+    )
+
+
+def _validate_segments(
+    raw_segments: list[Any],
+    duration_sec: float | None = None,
+) -> list[dict[str, float | None]]:
+    if len(raw_segments) == 0:
+        raise VideoReviewError(400, "invalid_time_range", "至少需要 1 个时间点或时间区间")
+    if len(raw_segments) > MAX_FEEDBACK_SEGMENTS:
+        raise VideoReviewError(
+            400,
+            "too_many_segments",
+            f"单条意见最多支持 {MAX_FEEDBACK_SEGMENTS} 个时间段",
+        )
+    normalized: list[dict[str, float | None]] = []
+    for raw in raw_segments:
+        if not isinstance(raw, dict):
+            raise VideoReviewError(400, "invalid_time_range", "时间段格式无效")
+        if "start_sec" not in raw or raw.get("start_sec") is None:
+            raise VideoReviewError(400, "invalid_time_range", "时间段缺少 start_sec")
+        normalized.append(
+            _normalize_single_segment_value(
+                raw.get("start_sec"),
+                raw.get("end_sec"),
+                duration_sec,
+                strict_range=True,
+            )
+        )
+    normalized.sort(key=_segment_sort_key)
+    return normalized
+
+
+def _normalize_persisted_segments(doc: dict[str, Any]) -> list[dict[str, float | None]]:
+    raw_segments = doc.get("segments")
+    if isinstance(raw_segments, list) and len(raw_segments) > 0:
+        parsed: list[dict[str, float | None]] = []
+        for entry in raw_segments:
+            if not isinstance(entry, dict):
+                continue
+            raw_start = entry.get("start_sec")
+            if raw_start is None:
+                continue
+            try:
+                start_sec = max(0.0, round(float(raw_start), 1))
+            except (TypeError, ValueError):
+                continue
+            raw_end = entry.get("end_sec")
+            end_sec: float | None = None
+            if raw_end is not None:
+                try:
+                    candidate = round(float(raw_end), 1)
+                    if candidate > start_sec:
+                        end_sec = candidate
+                except (TypeError, ValueError):
+                    end_sec = None
+            parsed.append({"start_sec": start_sec, "end_sec": end_sec})
+        if parsed:
+            parsed.sort(key=_segment_sort_key)
+            return parsed
+
+    timestamp_sec = max(0.0, round(float(doc.get("timestamp_sec") or 0.0), 1))
+    raw_end = doc.get("end_sec")
+    end_sec = None
+    if raw_end is not None:
+        try:
+            candidate = round(float(raw_end), 1)
+            if candidate > timestamp_sec:
+                end_sec = candidate
+        except (TypeError, ValueError):
+            end_sec = None
+    return [{"start_sec": timestamp_sec, "end_sec": end_sec}]
+
+
 def _validate_end_sec(
     timestamp_sec: float,
     raw_end: Any,
@@ -155,17 +303,17 @@ def _validate_end_sec(
 
 
 def _serialize_feedback(doc: dict[str, Any]) -> dict[str, Any]:
-    timestamp_sec = round(float(doc.get("timestamp_sec") or 0.0), 1)
-    raw_end = doc.get("end_sec")
-    end_sec = round(float(raw_end), 1) if raw_end is not None else None
-    if end_sec is not None and end_sec <= timestamp_sec:
-        end_sec = None
-    is_range = end_sec is not None
-    timecode_label = (
-        f"{_format_timecode(timestamp_sec)} - {_format_timecode(end_sec)}"
-        if is_range
-        else _format_timecode(timestamp_sec)
-    )
+    segments = _normalize_persisted_segments(doc)
+    timestamp_sec = float(segments[0]["start_sec"] or 0.0)
+    end_sec = segments[0]["end_sec"]
+    is_range = any(seg["end_sec"] is not None for seg in segments)
+    segment_count = len(segments)
+    is_multi_segment = segment_count > 1
+    timecode_labels = [
+        _format_segment_label(float(seg["start_sec"] or 0.0), seg["end_sec"])
+        for seg in segments
+    ]
+    timecode_label = " / ".join(timecode_labels)
     author_id = str(doc.get("author_id") or "").strip() or "anonymous"
     author_is_authenticated = bool(
         doc["author_is_authenticated"]
@@ -181,6 +329,10 @@ def _serialize_feedback(doc: dict[str, Any]) -> dict[str, Any]:
         "timestamp_sec": timestamp_sec,
         "end_sec": end_sec,
         "is_range": is_range,
+        "segments": segments,
+        "segment_count": segment_count,
+        "is_multi_segment": is_multi_segment,
+        "timecode_labels": timecode_labels,
         "timecode_label": timecode_label,
         "author_id": author_id,
         "author_name": str(doc.get("author_name") or "匿名同事"),
@@ -670,8 +822,17 @@ def create_feedback(
             if latest[0].get("duration_sec") is not None:
                 duration_sec = float(latest[0]["duration_sec"])
 
-    timestamp_sec = max(0.0, round(float(payload.get("timestamp_sec") or 0.0), 1))
-    end_sec = _validate_end_sec(timestamp_sec, payload.get("end_sec"), duration_sec)
+    raw_segments = payload.get("segments")
+    if isinstance(raw_segments, list) and len(raw_segments) > 0:
+        segments = _validate_segments(raw_segments, duration_sec)
+        timestamp_sec = float(segments[0]["start_sec"] or 0.0)
+        end_sec = segments[0]["end_sec"]
+    else:
+        if payload.get("timestamp_sec") is None:
+            raise VideoReviewError(400, "invalid_time_range", "请提供 timestamp_sec 或非空 segments")
+        timestamp_sec = max(0.0, round(float(payload.get("timestamp_sec") or 0.0), 1))
+        end_sec = _validate_end_sec(timestamp_sec, payload.get("end_sec"), duration_sec)
+        segments = [{"start_sec": timestamp_sec, "end_sec": end_sec}]
     now = _now()
     doc = {
         "_id": f"vrf_{uuid.uuid4().hex[:12]}",
@@ -681,6 +842,7 @@ def create_feedback(
         "version": version_num,
         "timestamp_sec": timestamp_sec,
         "end_sec": end_sec,
+        "segments": segments,
         "author_id": author_id,
         "author_name": author_name,
         "author_is_authenticated": author_is_authenticated,
@@ -721,22 +883,57 @@ def update_feedback(db: Any, feedback_id: str, payload: dict[str, Any]) -> dict[
             updates["author_name"] = author
     if payload.get("category_tags") is not None:
         updates["category_tags"] = _normalize_tags(payload["category_tags"])
-    if payload.get("timestamp_sec") is not None:
-        updates["timestamp_sec"] = max(0.0, round(float(payload["timestamp_sec"]), 1))
-    effective_start = float(updates.get("timestamp_sec", round(float(doc.get("timestamp_sec") or 0.0), 1)))
-    if "end_sec" in payload or "timestamp_sec" in updates:
-        duration_sec: float | None = None
+    duration_sec: float | None = None
+    if (
+        ("segments" in payload and payload.get("segments") is not None)
+        or "end_sec" in payload
+        or payload.get("timestamp_sec") is not None
+    ):
         version_id = str(doc.get("version_id") or "").strip()
         if version_id:
             ver_doc = db[VERSION_COLLECTION].find_one({"_id": version_id})
             if ver_doc is not None and ver_doc.get("duration_sec") is not None:
                 duration_sec = float(ver_doc["duration_sec"])
-        if "end_sec" in payload:
-            updates["end_sec"] = _validate_end_sec(effective_start, payload.get("end_sec"), duration_sec)
-        else:
-            existing_end = doc.get("end_sec")
-            if existing_end is not None and round(float(existing_end), 1) <= effective_start:
-                updates["end_sec"] = None
+
+    if "segments" in payload and payload.get("segments") is not None:
+        segments = _validate_segments(list(payload["segments"]), duration_sec)
+        updates["segments"] = segments
+        updates["timestamp_sec"] = float(segments[0]["start_sec"] or 0.0)
+        updates["end_sec"] = segments[0]["end_sec"]
+    else:
+        if payload.get("timestamp_sec") is not None:
+            updates["timestamp_sec"] = max(0.0, round(float(payload["timestamp_sec"]), 1))
+        effective_start = float(
+            updates.get("timestamp_sec", round(float(doc.get("timestamp_sec") or 0.0), 1))
+        )
+        if "end_sec" in payload or "timestamp_sec" in updates:
+            if "end_sec" in payload:
+                effective_end = _validate_end_sec(
+                    effective_start, payload.get("end_sec"), duration_sec
+                )
+            else:
+                existing_end = doc.get("end_sec")
+                effective_end = (
+                    round(float(existing_end), 1)
+                    if existing_end is not None and round(float(existing_end), 1) > effective_start
+                    else None
+                )
+            existing_segments = _normalize_persisted_segments(doc)
+            if len(existing_segments) > 1:
+                updated_segments = [
+                    {"start_sec": effective_start, "end_sec": effective_end},
+                    *existing_segments[1:],
+                ]
+                updated_segments.sort(key=_segment_sort_key)
+                updates["segments"] = updated_segments
+                updates["timestamp_sec"] = float(updated_segments[0]["start_sec"] or 0.0)
+                updates["end_sec"] = updated_segments[0]["end_sec"]
+            else:
+                updates["timestamp_sec"] = effective_start
+                updates["end_sec"] = effective_end
+                updates["segments"] = [
+                    {"start_sec": effective_start, "end_sec": effective_end}
+                ]
     db[FEEDBACK_COLLECTION].update_one({"_id": doc["_id"]}, {"$set": updates})
     refreshed = db[FEEDBACK_COLLECTION].find_one({"_id": doc["_id"]})
     return _serialize_feedback(refreshed or {**doc, **updates})

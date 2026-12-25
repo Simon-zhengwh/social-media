@@ -1,4 +1,12 @@
-import type { VideoReviewFeedback } from '../types'
+import type { VideoReviewFeedback, VideoReviewSegment } from '../types'
+
+export const MAX_FEEDBACK_SEGMENTS = 20
+
+export type DraftSegment = {
+  id: string
+  start: number
+  end: number | null
+}
 
 export function roundTenth(seconds: number): number {
   return Math.round(Math.max(0, seconds) * 10) / 10
@@ -22,6 +30,13 @@ export function formatTime(seconds: number | null | undefined): string {
 export function formatTimeRange(start: number, end: number | null | undefined): string {
   if (end != null && end > start) {
     return `${formatTime(start)} – ${formatTime(end)}`
+  }
+  return formatTime(start)
+}
+
+export function formatTimeRangeCompact(start: number, end: number | null | undefined): string {
+  if (end != null && end > start) {
+    return `${formatTime(start)}–${formatTime(end)}`
   }
   return formatTime(start)
 }
@@ -75,33 +90,214 @@ export function buildRulerTicks(duration: number): RulerTick[] {
   return ticks
 }
 
-export function isRangeFeedback(fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'end_sec'>): boolean {
+export function isRangeSegment(seg: { start_sec: number; end_sec?: number | null }): boolean {
+  return seg.end_sec != null && seg.end_sec > seg.start_sec
+}
+
+export function isRangeFeedback(
+  fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'end_sec' | 'segments'>,
+): boolean {
+  if (Array.isArray(fb.segments) && fb.segments.length > 0) {
+    return fb.segments.some((seg) => isRangeSegment(seg))
+  }
   return fb.end_sec != null && fb.end_sec > fb.timestamp_sec
+}
+
+export function sortSegments<T extends { start_sec: number; end_sec: number | null }>(
+  segments: T[],
+): T[] {
+  return [...segments].sort((a, b) => {
+    if (a.start_sec !== b.start_sec) return a.start_sec - b.start_sec
+    const aHasEnd = a.end_sec != null ? 1 : 0
+    const bHasEnd = b.end_sec != null ? 1 : 0
+    if (aHasEnd !== bHasEnd) return aHasEnd - bHasEnd
+    return (a.end_sec ?? 0) - (b.end_sec ?? 0)
+  })
+}
+
+export function sortDraftSegments(segments: DraftSegment[]): DraftSegment[] {
+  return [...segments].sort((a, b) => {
+    if (a.start !== b.start) return a.start - b.start
+    const aHasEnd = a.end != null ? 1 : 0
+    const bHasEnd = b.end != null ? 1 : 0
+    if (aHasEnd !== bHasEnd) return aHasEnd - bHasEnd
+    return (a.end ?? 0) - (b.end ?? 0)
+  })
+}
+
+export function getFeedbackSegments(
+  fb: Pick<VideoReviewFeedback, 'timestamp_sec' | 'end_sec' | 'segments'>,
+): VideoReviewSegment[] {
+  if (Array.isArray(fb.segments) && fb.segments.length > 0) {
+    const normalized = fb.segments.map((seg) => {
+      const start = roundTenth(seg.start_sec)
+      const end = seg.end_sec != null ? roundTenth(seg.end_sec) : null
+      return {
+        start_sec: start,
+        end_sec: end != null && end > start ? end : null,
+      }
+    })
+    return sortSegments(normalized)
+  }
+  const start = roundTenth(fb.timestamp_sec)
+  const end = fb.end_sec != null ? roundTenth(fb.end_sec) : null
+  return [{ start_sec: start, end_sec: end != null && end > start ? end : null }]
+}
+
+export function normalizeFeedbackSegmentsPayload(
+  draftSegments: DraftSegment[],
+  fallbackPointSec: number,
+): VideoReviewSegment[] {
+  if (draftSegments.length === 0) {
+    return [{ start_sec: roundTenth(fallbackPointSec), end_sec: null }]
+  }
+  const mapped = draftSegments.map((seg) => {
+    const start = roundTenth(seg.start)
+    const end = seg.end != null ? roundTenth(seg.end) : null
+    return {
+      start_sec: start,
+      end_sec: end != null && end > start ? end : null,
+    }
+  })
+  return sortSegments(mapped).slice(0, MAX_FEEDBACK_SEGMENTS)
+}
+
+export function findAvailableRangeAt(
+  playhead: number,
+  duration: number,
+  existing: Array<Pick<DraftSegment, 'start' | 'end'>>,
+  defaultSpan = 2.0,
+  minSpan = 0.4,
+): { start: number; end: number } | null {
+  if (!Number.isFinite(duration) || duration <= 0) return null
+  const dur = roundTenth(duration)
+  const span = Math.min(defaultSpan, Math.max(minSpan, dur))
+  const pad = 0.1
+
+  const occupied = existing
+    .filter((seg): seg is { start: number; end: number } => seg.end != null && seg.end > seg.start)
+    .map((seg) => ({ start: Math.max(0, seg.start - pad), end: Math.min(dur, seg.end + pad) }))
+    .sort((a, b) => a.start - b.start || a.end - b.end)
+
+  // Merge overlapping occupied intervals
+  const merged: Array<{ start: number; end: number }> = []
+  for (const interval of occupied) {
+    const last = merged[merged.length - 1]
+    if (last && interval.start <= last.end) {
+      last.end = Math.max(last.end, interval.end)
+    } else {
+      merged.push({ ...interval })
+    }
+  }
+
+  // Compute free gaps
+  const gaps: Array<{ start: number; end: number }> = []
+  let cursor = 0
+  for (const busy of merged) {
+    if (busy.start > cursor) {
+      gaps.push({ start: roundTenth(cursor), end: roundTenth(busy.start) })
+    }
+    cursor = Math.max(cursor, busy.end)
+  }
+  if (cursor < dur) {
+    gaps.push({ start: roundTenth(cursor), end: dur })
+  }
+
+  // First try placing directly at playhead if it doesn't overlap any existing range
+  const target = clampTime(playhead, dur)
+  let idealStart = target
+  if (idealStart + span > dur) idealStart = roundTenth(Math.max(0, dur - span))
+  const idealEnd = clampTime(idealStart + span, dur)
+  const overlaps = merged.some((busy) => idealStart < busy.end && idealEnd > busy.start)
+  if (!overlaps && idealEnd > idealStart) {
+    return { start: idealStart, end: idealEnd }
+  }
+
+  // Next look for the first gap at or after playhead that fits at least minSpan
+  const usable = gaps.filter((gap) => roundTenth(gap.end - gap.start) >= Math.min(minSpan, dur))
+  const afterGap = usable.find((gap) => gap.end - Math.max(gap.start, target) >= Math.min(minSpan, dur))
+  if (afterGap) {
+    const s = roundTenth(Math.max(afterGap.start, target))
+    const e = clampTime(Math.min(afterGap.end, s + span), dur)
+    if (e > s) return { start: s, end: e }
+  }
+
+  // Otherwise take the earliest usable gap on the timeline
+  if (usable.length > 0) {
+    const first = usable[0]
+    const s = roundTenth(first.start)
+    const e = clampTime(Math.min(first.end, s + span), dur)
+    if (e > s) return { start: s, end: e }
+  }
+
+  // Fallback when track is completely covered: place at playhead
+  return { start: idealStart, end: idealEnd }
 }
 
 export type PackedRangeFeedback = {
   feedback: VideoReviewFeedback
+  segmentIndex: number
+  segment: VideoReviewSegment
   lane: number
   start: number
   end: number
+}
+
+export type UnpackedPointFeedback = {
+  feedback: VideoReviewFeedback
+  segmentIndex: number
+  sec: number
+}
+
+export function unpackPointFeedback(items: VideoReviewFeedback[]): UnpackedPointFeedback[] {
+  const result: UnpackedPointFeedback[] = []
+  for (const fb of items) {
+    const segs = getFeedbackSegments(fb)
+    segs.forEach((seg, segmentIndex) => {
+      if (!isRangeSegment(seg)) {
+        result.push({
+          feedback: fb,
+          segmentIndex,
+          sec: Math.max(0, seg.start_sec),
+        })
+      }
+    })
+  }
+  return result
 }
 
 export function packRangeFeedback(
   items: VideoReviewFeedback[],
   maxLanes = 3,
 ): { ranges: PackedRangeFeedback[]; laneCount: number } {
-  const sorted = items
-    .filter((fb) => isRangeFeedback(fb))
-    .map((fb) => ({
-      feedback: fb,
-      start: Math.max(0, fb.timestamp_sec),
-      end: Math.max(fb.timestamp_sec + 0.1, fb.end_sec ?? fb.timestamp_sec),
-    }))
-    .sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start))
+  const flattened: Array<{
+    feedback: VideoReviewFeedback
+    segmentIndex: number
+    segment: VideoReviewSegment
+    start: number
+    end: number
+  }> = []
+
+  for (const fb of items) {
+    const segs = getFeedbackSegments(fb)
+    segs.forEach((seg, segmentIndex) => {
+      if (isRangeSegment(seg)) {
+        flattened.push({
+          feedback: fb,
+          segmentIndex,
+          segment: seg,
+          start: Math.max(0, seg.start_sec),
+          end: Math.max(seg.start_sec + 0.1, seg.end_sec ?? seg.start_sec),
+        })
+      }
+    })
+  }
+
+  flattened.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start))
 
   const laneEnds: number[] = []
   const ranges: PackedRangeFeedback[] = []
-  for (const entry of sorted) {
+  for (const entry of flattened) {
     let assigned = -1
     for (let i = 0; i < laneEnds.length; i += 1) {
       // Tiny buffer prevents touching bars from visually fusing together.
@@ -128,6 +324,8 @@ export function packRangeFeedback(
     }
     ranges.push({
       feedback: entry.feedback,
+      segmentIndex: entry.segmentIndex,
+      segment: entry.segment,
       lane: assigned,
       start: entry.start,
       end: entry.end,

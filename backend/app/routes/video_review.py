@@ -49,10 +49,16 @@ class BatchPatchPayload(BaseModel):
     items: list[BatchItemPayload] | None = None
 
 
+class FeedbackSegmentPayload(BaseModel):
+    start_sec: float = Field(ge=0.0, le=86400.0)
+    end_sec: float | None = Field(default=None, ge=0.0, le=86400.0)
+
+
 class FeedbackCreatePayload(BaseModel):
     version_id: str | None = None
-    timestamp_sec: float = Field(ge=0.0, le=86400.0)
+    timestamp_sec: float | None = Field(default=None, ge=0.0, le=86400.0)
     end_sec: float | None = Field(default=None, ge=0.0, le=86400.0)
+    segments: list[FeedbackSegmentPayload] | None = None
     author_name: str = Field(default="", max_length=40)
     category_tags: list[str] = Field(default_factory=list, max_length=12)
     scope: str = "this_video"
@@ -91,6 +97,7 @@ class FeedbackPatchPayload(BaseModel):
     category_tags: list[str] | None = None
     timestamp_sec: float | None = Field(default=None, ge=0.0, le=86400.0)
     end_sec: float | None = Field(default=None, ge=0.0, le=86400.0)
+    segments: list[FeedbackSegmentPayload] | None = None
 
 
 def _parse_json_field(raw: str | None) -> Any:

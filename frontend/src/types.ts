@@ -1020,6 +1020,11 @@ export type VideoReviewViewer = {
   login_url?: string | null
 }
 
+export type VideoReviewSegment = {
+  start_sec: number
+  end_sec: number | null
+}
+
 export type VideoReviewFeedback = {
   id: string
   batch_id: string
@@ -1029,6 +1034,10 @@ export type VideoReviewFeedback = {
   timestamp_sec: number
   end_sec: number | null
   is_range?: boolean
+  segments?: VideoReviewSegment[]
+  segment_count?: number
+  is_multi_segment?: boolean
+  timecode_labels?: string[]
   timecode_label?: string
   author_id?: string
   author_name: string

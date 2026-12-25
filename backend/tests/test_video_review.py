@@ -511,3 +511,254 @@ def test_remote_media_proxy_adds_accept_ranges_and_forwards_range(tmp_path: Path
     assert range_resp.headers["accept-ranges"] == "bytes"
     assert range_resp.headers["content-range"] == "bytes 0-3/10"
     assert range_resp.content == b"ftyp"
+
+
+def test_multi_segment_feedback_sorting_validation_legacy_compat_and_export(tmp_path: Path):
+    db = _FakeDb()
+    settings = Settings(storage_dir=str(tmp_path / "storage"), max_video_review_bytes=1_000_000)
+    store = LocalObjectStore(settings.storage_path / "objects")
+    app = FastAPI()
+    app.state.db = db
+    app.state.store = store
+    app.state.settings = settings
+    app.state.merchant_id = "merchant-1"
+
+    @app.exception_handler(service.VideoReviewError)
+    async def _handle(_, exc: service.VideoReviewError):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
+    app.include_router(video_review_route.router, prefix="/api/merchants/{merchant_id}")
+    client = TestClient(app)
+
+    client.post(
+        "/api/merchants/merchant-1/video-review/batches",
+        json={
+            "slug": "multi-seg",
+            "title": "Multi Segment Batch",
+            "items": [{"item_id": "clip-1", "title": "Clip 1"}],
+        },
+    )
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"0" * 1024
+    v1 = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/versions",
+        data={"label": "v1", "duration_sec": "16.0"},
+        files={"video": ("clip.mp4", fake_mp4, "video/mp4")},
+    ).json()
+
+    # 1. Create multi-segment feedback out of order; verify rounding, sorting, and top-level sync
+    resp = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "segments": [
+                {"start_sec": 8.54, "end_sec": 10.16},
+                {"start_sec": 2.08, "end_sec": 4.02},
+            ],
+            "author_name": "小陈",
+            "scope": "long_term_rule",
+            "comment": "这两处节奏拖慢",
+        },
+    )
+    assert resp.status_code == 201
+    fb = resp.json()
+    assert fb["segments"] == [
+        {"start_sec": 2.1, "end_sec": 4.0},
+        {"start_sec": 8.5, "end_sec": 10.2},
+    ]
+    assert fb["timestamp_sec"] == 2.1
+    assert fb["end_sec"] == 4.0
+    assert fb["is_range"] is True
+    assert fb["segment_count"] == 2
+    assert fb["is_multi_segment"] is True
+    assert fb["timecode_labels"] == ["00:02.1 - 00:04.0", "00:08.5 - 00:10.2"]
+    assert fb["timecode_label"] == "00:02.1 - 00:04.0 / 00:08.5 - 00:10.2"
+
+    # Raw persisted document keeps timestamp_sec indexed at segment 0
+    raw_doc = db.video_review_feedback.find_one({"_id": fb["id"]})
+    assert raw_doc is not None
+    assert raw_doc["timestamp_sec"] == 2.1
+    assert raw_doc["end_sec"] == 4.0
+    assert len(raw_doc["segments"]) == 2
+
+    # 2. Mixed points and ranges also work without sending top-level timestamp_sec
+    mixed_resp = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "segments": [
+                {"start_sec": 11.2, "end_sec": None},
+                {"start_sec": 5.0, "end_sec": 6.3},
+                {"start_sec": 1.4},
+            ],
+            "author_name": "小周",
+            "comment": "混选单点与区间",
+        },
+    )
+    assert mixed_resp.status_code == 201
+    mixed = mixed_resp.json()
+    assert mixed["timestamp_sec"] == 1.4
+    assert mixed["end_sec"] is None
+    assert mixed["is_range"] is True
+    assert mixed["segment_count"] == 3
+    assert mixed["is_multi_segment"] is True
+    assert mixed["timecode_labels"] == ["00:01.4", "00:05.0 - 00:06.3", "00:11.2"]
+    assert mixed["timecode_label"] == "00:01.4 / 00:05.0 - 00:06.3 / 00:11.2"
+
+    # 3. Single legacy payload without segments auto-fills 1-element segments
+    legacy_create = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "timestamp_sec": 13.5,
+            "author_name": "小赵",
+            "comment": "单点旧接口",
+        },
+    )
+    assert legacy_create.status_code == 201
+    single = legacy_create.json()
+    assert single["segments"] == [{"start_sec": 13.5, "end_sec": None}]
+    assert single["segment_count"] == 1
+    assert single["is_multi_segment"] is False
+    assert single["timecode_labels"] == ["00:13.5"]
+    assert single["timecode_label"] == "00:13.5"
+
+    # 4. Reading historical DB document without segments normalizes seamlessly
+    batch_id = client.get("/api/merchants/merchant-1/video-review/batches/multi-seg").json()["id"]
+    db.video_review_feedback.insert_one(
+        {
+            "_id": "vrf_legacy_doc",
+            "batch_id": batch_id,
+            "item_id": "clip-1",
+            "version_id": v1["id"],
+            "version": 1,
+            "timestamp_sec": 3.2,
+            "end_sec": 4.8,
+            "author_name": "历史同事",
+            "category_tags": [],
+            "scope": "this_video",
+            "comment": "历史无 segments 记录",
+            "status": "open",
+        }
+    )
+
+    # 5. Strict validation for segments
+    bad_equal = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "segments": [{"start_sec": 5.0, "end_sec": 5.0}],
+            "author_name": "A",
+            "comment": "equal",
+        },
+    )
+    assert bad_equal.status_code == 400
+
+    bad_round_collapse = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "segments": [{"start_sec": 5.0, "end_sec": 5.04}],
+            "author_name": "A",
+            "comment": "rounded equal",
+        },
+    )
+    assert bad_round_collapse.status_code == 400
+
+    bad_reverse = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "segments": [{"start_sec": 7.0, "end_sec": 6.0}],
+            "author_name": "A",
+            "comment": "reverse",
+        },
+    )
+    assert bad_reverse.status_code == 400
+
+    bad_over_dur = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "segments": [{"start_sec": 12.0, "end_sec": 18.0}],
+            "author_name": "A",
+            "comment": "over duration",
+        },
+    )
+    assert bad_over_dur.status_code == 400
+
+    too_many = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={
+            "version_id": v1["id"],
+            "segments": [{"start_sec": round(i * 0.5, 1)} for i in range(21)],
+            "author_name": "A",
+            "comment": "too many",
+        },
+    )
+    assert too_many.status_code == 400
+
+    missing_anchor = client.post(
+        "/api/merchants/merchant-1/video-review/batches/multi-seg/items/clip-1/feedback",
+        json={"version_id": v1["id"], "author_name": "A", "comment": "missing"},
+    )
+    assert missing_anchor.status_code == 400
+
+    # 6. Patch segments updates and re-sorts cleanly; empty list rejected
+    empty_patch = client.patch(
+        f"/api/merchants/merchant-1/video-review/feedback/{fb['id']}",
+        json={"segments": []},
+    )
+    assert empty_patch.status_code == 400
+
+    patch_ok = client.patch(
+        f"/api/merchants/merchant-1/video-review/feedback/{fb['id']}",
+        json={
+            "segments": [
+                {"start_sec": 9.0, "end_sec": 11.0},
+                {"start_sec": 1.0, "end_sec": 2.5},
+                {"start_sec": 14.2},
+            ]
+        },
+    )
+    assert patch_ok.status_code == 200
+    patched = patch_ok.json()
+    assert patched["timestamp_sec"] == 1.0
+    assert patched["end_sec"] == 2.5
+    assert patched["segment_count"] == 3
+    assert patched["is_multi_segment"] is True
+    assert patched["timecode_label"] == "00:01.0 - 00:02.5 / 00:09.0 - 00:11.0 / 00:14.2"
+
+    # Legacy end_sec patch on multi-segment preserves the remaining segments
+    legacy_patch = client.patch(
+        f"/api/merchants/merchant-1/video-review/feedback/{fb['id']}",
+        json={"end_sec": 3.0},
+    )
+    assert legacy_patch.status_code == 200
+    assert legacy_patch.json()["segments"][0] == {"start_sec": 1.0, "end_sec": 3.0}
+    assert legacy_patch.json()["segment_count"] == 3
+
+    # 7. Batch export and rules export include full multi-segment fields and normalize legacy doc
+    exp = client.get("/api/merchants/merchant-1/video-review/batches/multi-seg/export").json()
+    by_id = {row["id"]: row for row in exp["items"][0]["feedback"]}
+    assert by_id["vrf_legacy_doc"]["segments"] == [{"start_sec": 3.2, "end_sec": 4.8}]
+    assert by_id["vrf_legacy_doc"]["segment_count"] == 1
+    assert by_id["vrf_legacy_doc"]["is_multi_segment"] is False
+    assert by_id["vrf_legacy_doc"]["timecode_labels"] == ["00:03.2 - 00:04.8"]
+
+    assert by_id[fb["id"]]["is_multi_segment"] is True
+    assert by_id[fb["id"]]["segment_count"] == 3
+    assert by_id[fb["id"]]["timecode_label"] == "00:01.0 - 00:03.0 / 00:09.0 - 00:11.0 / 00:14.2"
+
+    rules = client.get("/api/merchants/merchant-1/video-review/export-rules").json()
+    assert rules["total_rules"] == 1
+    rule = rules["long_term_rules"][0]
+    assert rule["is_multi_segment"] is True
+    assert rule["segment_count"] == 3
+    assert rule["timecode_labels"] == ["00:01.0 - 00:03.0", "00:09.0 - 00:11.0", "00:14.2"]
+    assert rule["timecode_label"] == "00:01.0 - 00:03.0 / 00:09.0 - 00:11.0 / 00:14.2"
+

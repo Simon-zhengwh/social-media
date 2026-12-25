@@ -17,6 +17,7 @@ import type {
   VideoReviewFeedback,
   VideoReviewItem,
   VideoReviewScope,
+  VideoReviewSegment,
   VideoReviewVersion,
   VideoReviewViewer,
 } from '../types'
@@ -24,10 +25,17 @@ import ConfirmDialog from './ConfirmDialog'
 import VideoReviewTimeline, { type TimeRange } from './VideoReviewTimeline'
 import {
   clampTime,
+  findAvailableRangeAt,
   formatTime,
   formatTimeRange,
-  isRangeFeedback,
+  formatTimeRangeCompact,
+  getFeedbackSegments,
+  isRangeSegment,
+  MAX_FEEDBACK_SEGMENTS,
+  normalizeFeedbackSegmentsPayload,
   roundTenth,
+  sortDraftSegments,
+  type DraftSegment,
 } from './videoReviewUtils'
 import './VideoReviewPage.css'
 
@@ -243,6 +251,23 @@ function PinIcon() {
   )
 }
 
+function PanelLeftIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="3" y="4" width="14" height="12" rx="2" />
+      <path d="M7.8 4v12" />
+    </svg>
+  )
+}
+
+function ChevronDownIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M5.5 7.5L10 12l4.5-4.5" />
+    </svg>
+  )
+}
+
 export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const [batches, setBatches] = useState<VideoReviewBatchSummary[]>([])
   const [merchantRuleCount, setMerchantRuleCount] = useState(0)
@@ -265,6 +290,9 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
 
   const [moreOpen, setMoreOpen] = useState(false)
   const moreRef = useRef<HTMLDivElement>(null)
+  const [railCollapsed, setRailCollapsed] = useState(false)
+  const [batchMenuOpen, setBatchMenuOpen] = useState(false)
+  const batchMenuRef = useRef<HTMLDivElement>(null)
   const [feedbackFilter, setFeedbackFilter] = useState<FeedbackFilter>('all')
 
   // Player state
@@ -281,10 +309,31 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const pulseTimerRef = useRef<number | null>(null)
 
   // Timeline selection & highlighting
+  const segmentSeqRef = useRef(0)
   const [pinnedTime, setPinnedTime] = useState(0)
-  const [selectedRange, setSelectedRange] = useState<TimeRange | null>(null)
+  const [draftSegments, setDraftSegments] = useState<DraftSegment[]>([])
+  const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null)
+  const [previewLoopRange, setPreviewLoopRange] = useState<TimeRange | null>(null)
   const [loopRange, setLoopRange] = useState(false)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
+  const [hoveredFeedbackId, setHoveredFeedbackId] = useState<string | null>(null)
+
+  const nextSegmentId = useCallback(() => {
+    segmentSeqRef.current += 1
+    return `seg_${Date.now().toString(36)}_${segmentSeqRef.current}`
+  }, [])
+
+  const activeDraftSegment = useMemo(
+    () => draftSegments.find((seg) => seg.id === activeSegmentId) ?? draftSegments[0] ?? null,
+    [draftSegments, activeSegmentId],
+  )
+
+  const activeLoopRange: TimeRange | null = useMemo(() => {
+    if (activeDraftSegment && activeDraftSegment.end != null && activeDraftSegment.end > activeDraftSegment.start) {
+      return { start: activeDraftSegment.start, end: activeDraftSegment.end }
+    }
+    return previewLoopRange
+  }, [activeDraftSegment, previewLoopRange])
 
   // Composer state
   const [guestName, setGuestName] = useState(() => {
@@ -346,14 +395,17 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       if (identityOpen && identityRef.current && !identityRef.current.contains(event.target as Node)) {
         setIdentityOpen(false)
       }
+      if (batchMenuOpen && batchMenuRef.current && !batchMenuRef.current.contains(event.target as Node)) {
+        setBatchMenuOpen(false)
+      }
     }
     document.addEventListener('mousedown', handleOutside)
     return () => document.removeEventListener('mousedown', handleOutside)
-  }, [moreOpen, identityOpen])
+  }, [moreOpen, identityOpen, batchMenuOpen])
 
   useEffect(() => {
-    if (!selectedRange) setLoopRange(false)
-  }, [selectedRange])
+    if (!activeLoopRange) setLoopRange(false)
+  }, [activeLoopRange])
 
   useEffect(() => {
     const el = videoRef.current
@@ -509,8 +561,12 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     const el = videoRef.current
     if (!el || !playbackUrl) return
     if (el.paused) {
-      if (selectedRange && loopRange && (el.currentTime < selectedRange.start || el.currentTime >= selectedRange.end)) {
-        el.currentTime = selectedRange.start
+      if (
+        activeLoopRange &&
+        loopRange &&
+        (el.currentTime < activeLoopRange.start || el.currentTime >= activeLoopRange.end)
+      ) {
+        el.currentTime = activeLoopRange.start
       }
       void el.play().catch(() => undefined)
       triggerPulse('play')
@@ -518,7 +574,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       el.pause()
       triggerPulse('pause')
     }
-  }, [playbackUrl, selectedRange, loopRange, triggerPulse])
+  }, [playbackUrl, activeLoopRange, loopRange, triggerPulse])
 
   // Keyboard shortcuts: Space = play/pause, Left/Right = ±0.5s
   useEffect(() => {
@@ -546,9 +602,12 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     setIsPlaying(false)
     setCurrentTime(0)
     setPinnedTime(0)
-    setSelectedRange(null)
+    setDraftSegments([])
+    setActiveSegmentId(null)
+    setPreviewLoopRange(null)
     setLoopRange(false)
     setHighlightedId(null)
+    setHoveredFeedbackId(null)
     setMediaDuration(nextDuration)
   }
 
@@ -626,44 +685,133 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
   const handleTimeUpdate = (event: React.SyntheticEvent<HTMLVideoElement>) => {
     const el = event.currentTarget
     const t = el.currentTime
-    if (selectedRange && loopRange && !el.paused && t >= selectedRange.end) {
-      el.currentTime = selectedRange.start
-      setCurrentTime(selectedRange.start)
+    if (activeLoopRange && loopRange && !el.paused && t >= activeLoopRange.end) {
+      el.currentTime = activeLoopRange.start
+      setCurrentTime(activeLoopRange.start)
       return
     }
     setCurrentTime(t)
   }
 
-  const handleToggleRangeMode = () => {
-    if (selectedRange) {
-      setSelectedRange(null)
-      setLoopRange(false)
-      setPinnedTime(roundTenth(currentTime))
+  const handleAddRange = useCallback(
+    (start: number, end: number) => {
+      if (effectiveDuration <= 0) return
+      const s = clampTime(Math.min(start, end), effectiveDuration)
+      const e = clampTime(Math.max(start, end), effectiveDuration)
+      if (e <= s) return
+      if (draftSegments.length >= MAX_FEEDBACK_SEGMENTS) {
+        showToast(`单条意见最多支持 ${MAX_FEEDBACK_SEGMENTS} 个时间段`)
+        return
+      }
+      const id = nextSegmentId()
+      setDraftSegments((prev) => sortDraftSegments([...prev, { id, start: s, end: e }]))
+      setActiveSegmentId(id)
+      setPreviewLoopRange(null)
+      setPinnedTime(s)
+    },
+    [effectiveDuration, draftSegments.length, nextSegmentId, showToast],
+  )
+
+  const handleAddRangeAtPlayhead = useCallback(() => {
+    if (effectiveDuration <= 0) return
+    if (draftSegments.length >= MAX_FEEDBACK_SEGMENTS) {
+      showToast(`单条意见最多支持 ${MAX_FEEDBACK_SEGMENTS} 个时间段`)
       return
     }
-    if (effectiveDuration <= 0) return
-    const dur = roundTenth(effectiveDuration)
-    const span = Math.min(2.0, Math.max(0.4, dur))
-    let start = roundTenth(currentTime)
-    if (start + span > dur) {
-      start = roundTenth(Math.max(0, dur - span))
-    }
-    const end = clampTime(start + span, dur)
-    setSelectedRange({ start, end })
-    setPinnedTime(start)
-  }
+    const slot = findAvailableRangeAt(currentTime, effectiveDuration, draftSegments, 2.0)
+    if (!slot) return
+    const id = nextSegmentId()
+    setDraftSegments((prev) => sortDraftSegments([...prev, { id, start: slot.start, end: slot.end }]))
+    setActiveSegmentId(id)
+    setPreviewLoopRange(null)
+    setPinnedTime(slot.start)
+    seekTo(slot.start, { keepAnchor: true })
+  }, [effectiveDuration, draftSegments, currentTime, nextSegmentId, showToast, seekTo])
 
-  const handleFeedbackClick = (fb: VideoReviewFeedback) => {
-    if (isRangeFeedback(fb)) {
-      const start = roundTenth(fb.timestamp_sec)
-      const end = roundTenth(fb.end_sec ?? fb.timestamp_sec)
-      setSelectedRange({ start, end })
+  const handleAddPointAtPlayhead = useCallback(() => {
+    if (effectiveDuration <= 0) return
+    const sec = clampTime(draftSegments.length === 0 ? pinnedTime : currentTime, effectiveDuration)
+    const exists = draftSegments.some((seg) => seg.end == null && seg.start === sec)
+    if (exists) {
+      showToast(`已包含 ${formatTime(sec)}`)
+      return
+    }
+    if (draftSegments.length >= MAX_FEEDBACK_SEGMENTS) {
+      showToast(`单条意见最多支持 ${MAX_FEEDBACK_SEGMENTS} 个时间段`)
+      return
+    }
+    const id = nextSegmentId()
+    setDraftSegments((prev) => sortDraftSegments([...prev, { id, start: sec, end: null }]))
+    setActiveSegmentId(id)
+    setPreviewLoopRange(null)
+    setLoopRange(false)
+    setPinnedTime(sec)
+  }, [effectiveDuration, draftSegments, pinnedTime, currentTime, nextSegmentId, showToast])
+
+  const handleUpdateSegment = useCallback(
+    (id: string, start: number, end: number | null) => {
+      setDraftSegments((prev) =>
+        sortDraftSegments(prev.map((seg) => (seg.id === id ? { ...seg, start, end } : seg))),
+      )
+      setActiveSegmentId(id)
+      setPreviewLoopRange(null)
+      setPinnedTime(start)
+    },
+    [],
+  )
+
+  const handleActivateSegment = useCallback(
+    (id: string, seek = true) => {
+      const target = draftSegments.find((seg) => seg.id === id)
+      if (!target) return
+      setActiveSegmentId(id)
+      setPreviewLoopRange(null)
+      if (target.end == null) setLoopRange(false)
+      setPinnedTime(target.start)
+      if (seek) {
+        seekTo(target.start, { keepAnchor: true })
+      }
+    },
+    [draftSegments, seekTo],
+  )
+
+  const handleRemoveSegment = useCallback(
+    (id: string) => {
+      setDraftSegments((prev) => {
+        const next = prev.filter((seg) => seg.id !== id)
+        if (next.length === 0) {
+          setActiveSegmentId(null)
+          setLoopRange(false)
+          setPinnedTime(roundTenth(currentTime))
+        } else if (activeSegmentId === id) {
+          setActiveSegmentId(next[0].id)
+          if (next[0].end == null) setLoopRange(false)
+        }
+        return next
+      })
+    },
+    [activeSegmentId, currentTime],
+  )
+
+  const handleClearSegments = useCallback(() => {
+    setDraftSegments([])
+    setActiveSegmentId(null)
+    setLoopRange(false)
+    setPinnedTime(roundTenth(currentTime))
+  }, [currentTime])
+
+  const handleFeedbackSegmentClick = (fb: VideoReviewFeedback, segment: VideoReviewSegment) => {
+    const start = roundTenth(segment.start_sec)
+    if (isRangeSegment(segment)) {
+      const end = roundTenth(segment.end_sec ?? segment.start_sec)
+      setPreviewLoopRange({ start, end })
       setPinnedTime(start)
       seekTo(start, { autoPlay: true, keepAnchor: true })
     } else {
-      setSelectedRange(null)
-      setPinnedTime(roundTenth(fb.timestamp_sec))
-      seekTo(fb.timestamp_sec, { autoPlay: true, keepAnchor: true })
+      setPreviewLoopRange(null)
+      setLoopRange(false)
+      setPinnedTime(start)
+      seekTo(start, { autoPlay: true, keepAnchor: true })
     }
     setHighlightedId(fb.id)
     window.setTimeout(() => {
@@ -784,14 +932,15 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       showToast('请先填写你的昵称，或去 AM 登录')
       return
     }
-    const startSec = selectedRange ? roundTenth(selectedRange.start) : roundTenth(pinnedTime)
-    const endSec = selectedRange && selectedRange.end > selectedRange.start ? roundTenth(selectedRange.end) : null
+    const segmentsPayload = normalizeFeedbackSegmentsPayload(draftSegments, pinnedTime)
+    const firstSeg = segmentsPayload[0]
     setSubmitting(true)
     try {
       const created = await createVideoReviewFeedback(batchDetail.slug, activeItem.item_id, {
         version_id: activeVersion?.id,
-        timestamp_sec: startSec,
-        end_sec: endSec,
+        timestamp_sec: firstSeg.start_sec,
+        end_sec: firstSeg.end_sec,
+        segments: segmentsPayload,
         ...(viewer.authenticated ? {} : { author_name: trimmedGuest }),
         category_tags: selectedTags,
         scope,
@@ -800,8 +949,18 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       setComment('')
       setSelectedTags([])
       setTagsExpanded(false)
+      setDraftSegments([])
+      setActiveSegmentId(null)
+      setPreviewLoopRange(null)
+      setLoopRange(false)
       setHighlightedId(created.id)
-      showToast(endSec != null ? '已添加区间意见' : '已添加打点意见')
+      showToast(
+        segmentsPayload.length > 1
+          ? `已添加 ${segmentsPayload.length} 处意见`
+          : firstSeg.end_sec != null
+            ? '已添加区间意见'
+            : '已添加打点意见',
+      )
       await refreshAfterMutation(activeItem.item_id)
       window.setTimeout(() => {
         const node = document.getElementById(`vr-fb-${created.id}`)
@@ -878,13 +1037,12 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
     }
   }
 
-  const anchorLabel = selectedRange
-    ? formatTimeRange(selectedRange.start, selectedRange.end)
-    : formatTime(pinnedTime)
-
-  const composerPlaceholder = selectedRange
-    ? `在 ${formatTimeRange(selectedRange.start, selectedRange.end)} 写意见，Enter 发送…`
-    : `在 ${formatTime(pinnedTime)} 写意见，Enter 发送（在轨道按住拖拽可选区间）…`
+  const composerPlaceholder =
+    draftSegments.length > 1
+      ? `针对已选 ${draftSegments.length} 处写同一条意见，Enter 发送…`
+      : activeDraftSegment
+        ? `在 ${formatTimeRange(activeDraftSegment.start, activeDraftSegment.end)} 写意见，Enter 发送…`
+        : `在 ${formatTime(pinnedTime)} 写意见，Enter 发送（在轨道拖选可多选）…`
 
   const avatarLetter = viewer.authenticated
     ? (viewer.user_name.trim()[0] ?? '我').toUpperCase()
@@ -928,71 +1086,100 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
             </button>
           ) : null}
 
-          <select
-            className="vr-select is-batch"
-            aria-label="选择审片批次"
-            value={activeBatchSlug}
-            onChange={(event) => handleSelectBatch(event.target.value)}
-          >
-            {batches.map((row) => (
-              <option key={row.id} value={row.slug}>
-                {row.title} ({row.item_count})
-              </option>
-            ))}
-          </select>
+          {railCollapsed ? (
+            <button
+              type="button"
+              className="vr-rail-expand-btn"
+              aria-label="展开选片栏"
+              title="展开左侧选片栏"
+              onClick={() => setRailCollapsed(false)}
+            >
+              <PanelLeftIcon />
+              <span>选片栏</span>
+            </button>
+          ) : null}
 
-          {batchDetail && batchDetail.items.length > 0 ? (
-            <div className="vr-item-switcher">
-              <button
-                type="button"
-                className="vr-step-btn"
-                aria-label="上一条视频"
-                disabled={batchDetail.items.length <= 1}
-                onClick={() => handleStepItem(-1)}
-              >
-                <ChevronLeftIcon />
-              </button>
-              <select
-                className="vr-select is-item"
-                aria-label="选择视频"
-                value={activeItem?.item_id ?? ''}
-                onChange={(event) => {
-                  const found = batchDetail.items.find((i) => i.item_id === event.target.value)
-                  if (found) handleSelectItem(found)
-                }}
-              >
-                {batchDetail.items.map((item, idx) => (
-                  <option key={item.item_id} value={item.item_id}>
-                    {String(idx + 1).padStart(2, '0')}/{String(batchDetail.items.length).padStart(2, '0')} · {item.title}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="vr-step-btn"
-                aria-label="下一条视频"
-                disabled={batchDetail.items.length <= 1}
-                onClick={() => handleStepItem(1)}
-              >
-                <ChevronRightIcon />
-              </button>
+          {activeItem ? (
+            <div className="vr-topbar-title" title={activeItem.title}>
+              <span className="vr-topbar-title-text">
+                {batchDetail && batchDetail.items.length > 0 && activeItemIndex >= 0
+                  ? `${String(activeItemIndex + 1).padStart(2, '0')}/${String(batchDetail.items.length).padStart(2, '0')} · `
+                  : ''}
+                {activeItem.title}
+              </span>
+              {activeVersion && sortedVersions.length >= 2 ? (
+                <span className="vr-topbar-ver-pill">v{activeVersion.version}</span>
+              ) : null}
             </div>
           ) : null}
 
-          {sortedVersions.length >= 2 ? (
-            <div className="vr-ver-segmented" role="group" aria-label="版本切换">
-              {sortedVersions.map((ver) => (
-                <button
-                  key={ver.id}
-                  type="button"
-                  className={ver.id === activeVersion?.id ? 'is-active' : ''}
-                  onClick={() => handleSwitchVersion(ver)}
-                >
-                  v{ver.version}
-                </button>
+          <div className="vr-topbar-pickers">
+            <select
+              className="vr-select is-batch"
+              aria-label="选择审片批次"
+              value={activeBatchSlug}
+              onChange={(event) => handleSelectBatch(event.target.value)}
+            >
+              {batches.map((row) => (
+                <option key={row.id} value={row.slug}>
+                  {row.title} ({row.item_count})
+                </option>
               ))}
-            </div>
-          ) : null}
+            </select>
+
+            {batchDetail && batchDetail.items.length > 0 ? (
+              <div className="vr-item-switcher">
+                <button
+                  type="button"
+                  className="vr-step-btn"
+                  aria-label="上一条视频"
+                  disabled={batchDetail.items.length <= 1}
+                  onClick={() => handleStepItem(-1)}
+                >
+                  <ChevronLeftIcon />
+                </button>
+                <select
+                  className="vr-select is-item"
+                  aria-label="选择视频"
+                  value={activeItem?.item_id ?? ''}
+                  onChange={(event) => {
+                    const found = batchDetail.items.find((i) => i.item_id === event.target.value)
+                    if (found) handleSelectItem(found)
+                  }}
+                >
+                  {batchDetail.items.map((item, idx) => (
+                    <option key={item.item_id} value={item.item_id}>
+                      {String(idx + 1).padStart(2, '0')}/{String(batchDetail.items.length).padStart(2, '0')} · {item.title}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="vr-step-btn"
+                  aria-label="下一条视频"
+                  disabled={batchDetail.items.length <= 1}
+                  onClick={() => handleStepItem(1)}
+                >
+                  <ChevronRightIcon />
+                </button>
+              </div>
+            ) : null}
+
+            {sortedVersions.length >= 2 ? (
+              <div className="vr-ver-segmented" role="group" aria-label="版本切换">
+                {sortedVersions.map((ver) => (
+                  <button
+                    key={ver.id}
+                    type="button"
+                    className={ver.id === activeVersion?.id ? 'is-active' : ''}
+                    onClick={() => handleSwitchVersion(ver)}
+                  >
+                    v{ver.version}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
         </div>
 
         <div className="vr-topbar-right">
@@ -1096,7 +1283,154 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
           <strong>当前批次暂无视频</strong>
         </div>
       ) : (
-        <div className="vr-main">
+        <div className={`vr-main${railCollapsed ? ' is-rail-collapsed' : ''}`}>
+          {!railCollapsed ? (
+            <aside className="vr-media-rail" aria-label="批次与视频列表">
+              <div className="vr-rail-section vr-rail-batch-section" ref={batchMenuRef}>
+                <div className="vr-rail-head-row">
+                  <span className="vr-rail-label">批次</span>
+                  <button
+                    type="button"
+                    className="vr-rail-collapse-btn"
+                    aria-label="收起选片栏"
+                    title="收起选片栏（横屏视频可用）"
+                    onClick={() => {
+                      setBatchMenuOpen(false)
+                      setRailCollapsed(true)
+                    }}
+                  >
+                    <PanelLeftIcon />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className={`vr-rail-batch-trigger${batchMenuOpen ? ' is-open' : ''}`}
+                  aria-haspopup="listbox"
+                  aria-expanded={batchMenuOpen}
+                  onClick={() => setBatchMenuOpen((prev) => !prev)}
+                >
+                  <span className="vr-rail-batch-name">
+                    {batchDetail.title}
+                  </span>
+                  <span className="vr-rail-batch-right">
+                    <span className="vr-rail-count-pill">{batchDetail.item_count}</span>
+                    <ChevronDownIcon />
+                  </span>
+                </button>
+                {batchMenuOpen ? (
+                  <div className="vr-rail-batch-menu" role="listbox" aria-label="切换审片批次">
+                    {batches.map((row) => {
+                      const isActive = row.slug === activeBatchSlug
+                      return (
+                        <button
+                          key={row.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          className={`vr-rail-batch-option${isActive ? ' is-active' : ''}`}
+                          onClick={() => {
+                            setBatchMenuOpen(false)
+                            handleSelectBatch(row.slug)
+                          }}
+                        >
+                          <span className="vr-rail-batch-opt-title">{row.title}</span>
+                          <span className="vr-rail-batch-opt-meta">
+                            <span>{row.item_count} 条</span>
+                            {row.open_feedback_count > 0 ? (
+                              <span className="vr-rail-open-dot">{row.open_feedback_count} 待处理</span>
+                            ) : null}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="vr-rail-list-head">
+                <span className="vr-rail-label">视频</span>
+                <span className="vr-rail-list-count">{batchDetail.items.length}</span>
+              </div>
+              <ul className="vr-rail-list" role="list">
+                {batchDetail.items.map((item, idx) => {
+                  const isActive = item.item_id === activeItem?.item_id
+                  const itemVersions = [...item.versions].sort((a, b) => a.version - b.version)
+                  const latestVer =
+                    item.versions.find((v) => v.id === item.current_version_id) ??
+                    item.versions[0] ??
+                    null
+                  const displayDuration =
+                    isActive && effectiveDuration > 0
+                      ? effectiveDuration
+                      : (latestVer?.duration_sec ?? 0)
+                  const openCount = batchDetail.feedback.filter(
+                    (fb) => fb.item_id === item.item_id && fb.status === 'open',
+                  ).length
+                  return (
+                    <li key={item.item_id}>
+                      <div
+                        className={`vr-rail-item${isActive ? ' is-active' : ''}`}
+                        role="button"
+                        tabIndex={0}
+                        aria-current={isActive ? 'true' : undefined}
+                        onClick={() => {
+                          if (!isActive) handleSelectItem(item)
+                        }}
+                        onKeyDown={(event) => {
+                          if ((event.key === 'Enter' || event.key === ' ') && !isActive) {
+                            event.preventDefault()
+                            handleSelectItem(item)
+                          }
+                        }}
+                      >
+                        <div className="vr-rail-item-title-row">
+                          <span className="vr-rail-seq">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                          <span className="vr-rail-item-title">{item.title}</span>
+                        </div>
+                        <div className="vr-rail-item-meta">
+                          {item.platform ? (
+                            <span className="vr-rail-platform">{item.platform}</span>
+                          ) : null}
+                          {displayDuration > 0 ? (
+                            <span className="vr-rail-duration">{formatTime(displayDuration)}</span>
+                          ) : null}
+                          {openCount > 0 ? (
+                            <span className="vr-rail-badge-open">{openCount} 待改</span>
+                          ) : null}
+                        </div>
+                        {isActive && itemVersions.length >= 2 ? (
+                          <div
+                            className="vr-rail-versions"
+                            role="group"
+                            aria-label="切换视频版本"
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            {itemVersions.map((ver) => (
+                              <button
+                                key={ver.id}
+                                type="button"
+                                className={ver.id === activeVersion?.id ? 'is-active' : ''}
+                                title={ver.label || ver.change_note || `v${ver.version}`}
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  handleSwitchVersion(ver)
+                                }}
+                              >
+                                v{ver.version}
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            </aside>
+          ) : null}
+
           <div className="vr-cinema" ref={stageRef}>
             <div className="vr-stage" onClick={togglePlay}>
               {playbackUrl ? (
@@ -1129,9 +1463,9 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
                       <PlayIcon />
                     </span>
                   ) : null}
-                  {selectedRange && loopRange ? (
+                  {activeLoopRange && loopRange ? (
                     <span className="vr-loop-badge">
-                      循环 {formatTimeRange(selectedRange.start, selectedRange.end)}
+                      循环 {formatTimeRange(activeLoopRange.start, activeLoopRange.end)}
                     </span>
                   ) : null}
                   {useNoBgm ? <span className="vr-audio-badge">无 BGM</span> : null}
@@ -1158,20 +1492,24 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
                 </span>
                 <button
                   type="button"
-                  className={`vr-ctrl-pill${selectedRange ? ' is-active' : ''}`}
-                  onClick={handleToggleRangeMode}
+                  className={`vr-ctrl-pill${draftSegments.length > 0 ? ' is-active' : ''}`}
+                  onClick={handleAddRangeAtPlayhead}
                   disabled={effectiveDuration <= 0}
-                  title={selectedRange ? '取消区间选择，回到单点' : '在当前时刻开启区间选择'}
+                  title={
+                    draftSegments.length > 0
+                      ? '在当前播放头再追加一段 2s 选区'
+                      : '在当前播放头开启 2s 区间选择'
+                  }
                 >
                   <RangeIcon />
-                  <span>{selectedRange ? '区间中' : '选区间'}</span>
+                  <span>{draftSegments.length > 0 ? '+ 再选一段' : '选区间'}</span>
                 </button>
-                {selectedRange ? (
+                {activeLoopRange ? (
                   <button
                     type="button"
                     className={`vr-ctrl-pill is-loop${loopRange ? ' is-active' : ''}`}
                     onClick={() => setLoopRange((prev) => !prev)}
-                    title="循环播放当前选中区间"
+                    title={`循环播放 ${formatTimeRange(activeLoopRange.start, activeLoopRange.end)}`}
                   >
                     <LoopIcon />
                     <span>循环</span>
@@ -1209,20 +1547,25 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
             <VideoReviewTimeline
               duration={effectiveDuration}
               currentTime={currentTime}
-              range={selectedRange}
+              segments={draftSegments}
+              activeSegmentId={activeSegmentId}
               feedback={itemFeedback}
               highlightedId={highlightedId}
+              hoveredFeedbackId={hoveredFeedbackId}
               disabled={effectiveDuration <= 0}
               onSeek={(sec, opts) => seekTo(sec, { ...opts, keepAnchor: true })}
               onSelectPoint={(sec) => {
                 setPinnedTime(roundTenth(sec))
+                setPreviewLoopRange(null)
                 setHighlightedId(null)
               }}
-              onRangeChange={(next) => {
-                setSelectedRange(next)
-                if (next) setPinnedTime(next.start)
-              }}
-              onFeedbackClick={handleFeedbackClick}
+              onActivateSegment={handleActivateSegment}
+              onAddRange={handleAddRange}
+              onUpdateSegment={handleUpdateSegment}
+              onRemoveSegment={handleRemoveSegment}
+              onClearSegments={handleClearSegments}
+              onHoverFeedback={setHoveredFeedbackId}
+              onFeedbackSegmentClick={handleFeedbackSegmentClick}
             />
           </div>
 
@@ -1256,7 +1599,7 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
                 <div className="vr-empty-guide">
                   <p className="vr-empty-title">还没有意见</p>
                   <ol className="vr-guide-steps">
-                    <li><span>1</span>点轨道选时刻，或按住拖出区间</li>
+                    <li><span>1</span>点轨道跳帧，按住拖选可连续多选区间</li>
                     <li><span>2</span>在下方写下修改意见</li>
                     <li><span>3</span>按 Enter 直接发送</li>
                   </ol>
@@ -1264,26 +1607,40 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
               ) : (
                 <ul className="vr-fb-list">
                   {filteredFeedback.map((fb) => {
-                    const isRange = isRangeFeedback(fb)
+                    const segs = getFeedbackSegments(fb)
                     const isResolved = fb.status === 'resolved'
                     const isRule = fb.scope === 'long_term_rule'
+                    const isLinked = highlightedId === fb.id || hoveredFeedbackId === fb.id
                     return (
                       <li
                         key={fb.id}
                         id={`vr-fb-${fb.id}`}
                         className={`vr-fb-card${isResolved ? ' is-resolved' : ''}${
                           isRule ? ' is-rule' : ''
-                        }${highlightedId === fb.id ? ' is-highlighted' : ''}`}
+                        }${isLinked ? ' is-highlighted' : ''}`}
+                        onMouseEnter={() => setHoveredFeedbackId(fb.id)}
+                        onMouseLeave={() =>
+                          setHoveredFeedbackId((prev) => (prev === fb.id ? null : prev))
+                        }
                       >
                         <div className="vr-fb-row-top">
-                          <button
-                            type="button"
-                            className={`vr-fb-tc${isRange ? ' is-range' : ''}${isRule ? ' is-rule' : ''}`}
-                            onClick={() => handleFeedbackClick(fb)}
-                          >
-                            {isRange ? '↔ ' : '● '}
-                            {formatTimeRange(fb.timestamp_sec, fb.end_sec)}
-                          </button>
+                          <div className="vr-fb-tc-group">
+                            {segs.map((seg, idx) => {
+                              const isSegRange = isRangeSegment(seg)
+                              return (
+                                <button
+                                  key={`${fb.id}-tc-${idx}`}
+                                  type="button"
+                                  className={`vr-fb-tc${isSegRange ? ' is-range' : ''}${isRule ? ' is-rule' : ''}`}
+                                  title={isSegRange ? '跳转并设为可循环预览区间' : '跳转到该时间点'}
+                                  onClick={() => handleFeedbackSegmentClick(fb, seg)}
+                                >
+                                  {isSegRange ? '↔ ' : '● '}
+                                  {formatTimeRangeCompact(seg.start_sec, seg.end_sec)}
+                                </button>
+                              )
+                            })}
+                          </div>
                           <strong className="vr-fb-author">
                             {fb.author_name}
                             {fb.author_is_authenticated ? (
@@ -1334,30 +1691,87 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
             <form className="vr-composer" onSubmit={(event) => void handleSubmitFeedback(event)}>
               <div className="vr-composer-top">
                 <div className="vr-anchor-group">
-                  <span className={`vr-anchor-pill${selectedRange ? ' is-range' : ''}`}>
-                    {selectedRange ? '↔ ' : '● '}
-                    {anchorLabel}
-                  </span>
-                  {selectedRange ? (
-                    <button
-                      type="button"
-                      className="vr-anchor-action"
-                      onClick={() => {
-                        setSelectedRange(null)
-                        setPinnedTime(roundTenth(currentTime))
-                      }}
-                    >
-                      × 改单点
-                    </button>
+                  {draftSegments.length === 0 ? (
+                    <>
+                      <span className="vr-anchor-pill">
+                        ● {formatTime(pinnedTime)}
+                      </span>
+                      <button
+                        type="button"
+                        className="vr-anchor-action"
+                        disabled={effectiveDuration <= 0}
+                        onClick={handleAddPointAtPlayhead}
+                        title="固定此秒以便继续多选其他时间点或区间"
+                      >
+                        + 加此秒
+                      </button>
+                      <button
+                        type="button"
+                        className="vr-anchor-action"
+                        disabled={effectiveDuration <= 0}
+                        onClick={handleAddRangeAtPlayhead}
+                      >
+                        设区间
+                      </button>
+                    </>
                   ) : (
-                    <button
-                      type="button"
-                      className="vr-anchor-action"
-                      disabled={effectiveDuration <= 0}
-                      onClick={handleToggleRangeMode}
-                    >
-                      设区间
-                    </button>
+                    <div className="vr-draft-chips" aria-label="已选时间段">
+                      {draftSegments.map((seg) => {
+                        const isSegRange = seg.end != null && seg.end > seg.start
+                        const isActive = seg.id === activeDraftSegment?.id
+                        return (
+                          <span
+                            key={seg.id}
+                            className={`vr-draft-chip${isSegRange ? ' is-range' : ''}${
+                              isActive ? ' is-active' : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              className="vr-draft-chip-label"
+                              onClick={() => handleActivateSegment(seg.id, true)}
+                              title="跳转到该时间段并激活轨道把手"
+                            >
+                              {isSegRange ? '↔ ' : '● '}
+                              {formatTimeRangeCompact(seg.start, seg.end)}
+                            </button>
+                            <button
+                              type="button"
+                              className="vr-draft-chip-del"
+                              aria-label={`移除 ${formatTimeRangeCompact(seg.start, seg.end)}`}
+                              onClick={() => handleRemoveSegment(seg.id)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        )
+                      })}
+                      <button
+                        type="button"
+                        className="vr-anchor-action is-chip"
+                        disabled={effectiveDuration <= 0}
+                        onClick={handleAddPointAtPlayhead}
+                        title="将当前播放头时刻加入多选"
+                      >
+                        + 加此秒
+                      </button>
+                      <button
+                        type="button"
+                        className="vr-anchor-action is-chip"
+                        disabled={effectiveDuration <= 0}
+                        onClick={handleAddRangeAtPlayhead}
+                        title="在当前播放头再添加一段 2s 选区"
+                      >
+                        + 加区间
+                      </button>
+                      <button
+                        type="button"
+                        className="vr-anchor-action is-chip is-clear"
+                        onClick={handleClearSegments}
+                      >
+                        清空
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -1624,10 +2038,10 @@ export default function VideoReviewPage({ merchantId, onOpenMenu }: Props) {
       {confirmDelete ? (
         <ConfirmDialog
           title="删除审片意见"
-          description={`确定删除 ${confirmDelete.author_name} 在 ${formatTimeRange(
-            confirmDelete.timestamp_sec,
-            confirmDelete.end_sec,
-          )} 的意见？`}
+          description={`确定删除 ${confirmDelete.author_name} 在 ${
+            confirmDelete.timecode_label ||
+            formatTimeRange(confirmDelete.timestamp_sec, confirmDelete.end_sec)
+          } 的意见？`}
           confirmLabel="删除"
           busy={busyFeedbackId === confirmDelete.id}
           onConfirm={() => void handleConfirmDelete()}

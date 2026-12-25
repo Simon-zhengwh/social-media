@@ -4,17 +4,24 @@ import test from 'node:test'
 import {
   buildRulerTicks,
   clampTime,
+  findAvailableRangeAt,
   formatTime,
   formatTimeRange,
+  formatTimeRangeCompact,
+  getFeedbackSegments,
   isRangeFeedback,
+  normalizeFeedbackSegmentsPayload,
   packRangeFeedback,
+  sortDraftSegments,
+  unpackPointFeedback,
 } from '../src/components/videoReviewUtils.ts'
-import type { VideoReviewFeedback } from '../src/types.ts'
+import type { VideoReviewFeedback, VideoReviewSegment } from '../src/types.ts'
 
 function makeFeedback(
   id: string,
   timestamp_sec: number,
   end_sec: number | null,
+  segments?: VideoReviewSegment[],
 ): VideoReviewFeedback {
   return {
     id,
@@ -24,6 +31,7 @@ function makeFeedback(
     version: 1,
     timestamp_sec,
     end_sec,
+    ...(segments ? { segments } : {}),
     author_name: 'Tester',
     category_tags: [],
     scope: 'this_video',
@@ -39,6 +47,7 @@ test('formatTime and formatTimeRange format tenths cleanly', () => {
   assert.equal(formatTime(5.24), '00:05.2')
   assert.equal(formatTime(65.9), '01:05.9')
   assert.equal(formatTimeRange(4.2, 7.8), '00:04.2 – 00:07.8')
+  assert.equal(formatTimeRangeCompact(4.2, 7.8), '00:04.2–00:07.8')
   assert.equal(formatTimeRange(4.2, null), '00:04.2')
   assert.equal(formatTimeRange(4.2, 4.2), '00:04.2')
 })
@@ -80,4 +89,65 @@ test('packRangeFeedback assigns non-overlapping lanes up to maxLanes', () => {
   assert.equal(laneById.r2, 1)
   assert.equal(laneById.r4, 2)
   assert.equal(laneById.r3, 0)
+})
+
+test('multi-segment feedback unpacks ranges and points separately', () => {
+  const mixed = makeFeedback('mix', 1.5, null, [
+    { start_sec: 9.2, end_sec: 11.0 },
+    { start_sec: 1.5, end_sec: null },
+    { start_sec: 3.0, end_sec: 4.5 },
+  ])
+  assert.equal(isRangeFeedback(mixed), true)
+  assert.deepEqual(getFeedbackSegments(mixed), [
+    { start_sec: 1.5, end_sec: null },
+    { start_sec: 3.0, end_sec: 4.5 },
+    { start_sec: 9.2, end_sec: 11.0 },
+  ])
+
+  const packed = packRangeFeedback([mixed], 3)
+  assert.equal(packed.ranges.length, 2)
+  assert.equal(packed.ranges[0].start, 3.0)
+  assert.equal(packed.ranges[0].end, 4.5)
+  assert.equal(packed.ranges[1].start, 9.2)
+  assert.equal(packed.ranges[1].end, 11.0)
+  assert.equal(packed.ranges[0].feedback.id, 'mix')
+  assert.equal(packed.ranges[1].feedback.id, 'mix')
+
+  const points = unpackPointFeedback([mixed])
+  assert.equal(points.length, 1)
+  assert.equal(points[0].sec, 1.5)
+  assert.equal(points[0].feedback.id, 'mix')
+})
+
+test('findAvailableRangeAt avoids existing selected ranges', () => {
+  const existing = [{ start: 2.0, end: 4.0 }]
+  // Free slot directly at playhead
+  assert.deepEqual(findAvailableRangeAt(8.5, 16.0, existing, 2.0), { start: 8.5, end: 10.5 })
+  // Overlapping playhead skips past existing range
+  const avoided = findAvailableRangeAt(2.5, 16.0, existing, 2.0)
+  assert.ok(avoided)
+  assert.ok(avoided.start >= 4.0)
+  assert.equal(avoided.end, Math.round((avoided.start + 2.0) * 10) / 10)
+  // Near end clamps inside duration
+  assert.deepEqual(findAvailableRangeAt(15.5, 16.0, [], 2.0), { start: 14.0, end: 16.0 })
+})
+
+test('sortDraftSegments and normalizeFeedbackSegmentsPayload sort and handle fallback', () => {
+  const draft = sortDraftSegments([
+    { id: 'b', start: 8.5, end: 10.2 },
+    { id: 'a', start: 2.1, end: 4.0 },
+    { id: 'c', start: 2.1, end: null },
+  ])
+  assert.deepEqual(
+    draft.map((s) => s.id),
+    ['c', 'a', 'b'],
+  )
+  assert.deepEqual(normalizeFeedbackSegmentsPayload(draft, 5.0), [
+    { start_sec: 2.1, end_sec: null },
+    { start_sec: 2.1, end_sec: 4.0 },
+    { start_sec: 8.5, end_sec: 10.2 },
+  ])
+  assert.deepEqual(normalizeFeedbackSegmentsPayload([], 4.74), [
+    { start_sec: 4.7, end_sec: null },
+  ])
 })
